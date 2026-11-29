@@ -34,6 +34,28 @@ jobs:
       - name: Build release
         run: src/deploy/build "$RELEASE"
 
+      # deploy/start reads these; the slot directory is open to the botforge
+      # account only. Unset secrets are left out, so WhatsApp stays off.
+      - name: Write secrets
+        env:
+          WHATSAPP_ACCESS_TOKEN: ${{ secrets.WHATSAPP_ACCESS_TOKEN }}
+          WHATSAPP_PHONE_NUMBER_ID: ${{ secrets.WHATSAPP_PHONE_NUMBER_ID }}
+          WHATSAPP_VERIFY_TOKEN: ${{ secrets.WHATSAPP_VERIFY_TOKEN }}
+          WHATSAPP_APP_SECRET: ${{ secrets.WHATSAPP_APP_SECRET }}
+          BOTFORGE_ADMIN_PASSWORD: ${{ secrets.BOTFORGE_ADMIN_PASSWORD }}
+        run: |
+          umask 027
+          : > "$SLOT/secrets.env.new"
+          for key in WHATSAPP_ACCESS_TOKEN WHATSAPP_PHONE_NUMBER_ID WHATSAPP_VERIFY_TOKEN \
+                     WHATSAPP_APP_SECRET BOTFORGE_ADMIN_PASSWORD; do
+            value=${!key}
+            [ -n "$value" ] || continue
+            case $value in *$'\n'*) echo "$key spans lines"; exit 1 ;; esac
+            printf '%s=%s\n' "$key" "$value" >> "$SLOT/secrets.env.new"
+          done
+          chmod 0640 "$SLOT/secrets.env.new"
+          mv -f "$SLOT/secrets.env.new" "$SLOT/secrets.env"
+
       - name: Switch and restart
         run: |
           ln -sfn "$RELEASE" "$SLOT/current.new"

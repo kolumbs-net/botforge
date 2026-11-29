@@ -79,3 +79,11 @@ language = "en"
 # [slack]
 # signing_secret = "..."
 # workspace_token = "..."
+
+# WhatsApp Cloud API webhook. Set the app secret: it is what proves a message
+# comes from Meta, and on WhatsApp the sender's phone number is the admin.
+# whatsapp_port = 8082
+# whatsapp_verify_token = "..."
+# whatsapp_access_token = "..."
+# whatsapp_phone_number_id = "..."
+# whatsapp_app_secret = "..."

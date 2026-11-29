@@ -2,9 +2,25 @@
 # Run botforge. Started by systemd as the botforge account, with PORT,
 # STATE_DIRECTORY and RUNTIME_DIRECTORY set by the service slot
 # (infra-orchestrator); everything else is botforge's own.
+#
+# WhatsApp is on when the slot gives WHATSAPP_PORT. Its credentials come from
+# secrets.env next to the releases, written by the deploy pipeline.
 set -euo pipefail
 
 release=$(dirname "$(readlink -f "$0")")
+secrets="$(dirname "$(dirname "$release")")/secrets.env"
+
+toml_string() {
+    local s=${1//\\/\\\\}
+    printf '"%s"' "${s//\"/\\\"}"
+}
+
+declare -A secret=()
+if [[ -r $secrets ]]; then
+    while IFS='=' read -r key value; do
+        [[ $key =~ ^[A-Z][A-Z0-9_]*$ ]] && secret[$key]=$value
+    done < "$secrets"
+fi
 
 umask 077
 config="$RUNTIME_DIRECTORY/bot.toml"
@@ -13,9 +29,35 @@ extensions = ["botforge.plugin"]
 websocket_port = $PORT
 # zoozl's routing memory and botforge's own data share one file.
 memory_path = "sqlite:///$STATE_DIRECTORY/botforge.db"
+TOML
+
+if [[ -n ${WHATSAPP_PORT:-} ]]; then
+    # Admin can run code, so WhatsApp needs both: the app secret proves a
+    # message comes from Meta, the password guards first-boot setup.
+    for key in WHATSAPP_ACCESS_TOKEN WHATSAPP_PHONE_NUMBER_ID WHATSAPP_VERIFY_TOKEN \
+               WHATSAPP_APP_SECRET BOTFORGE_ADMIN_PASSWORD; do
+        if [[ -z ${secret[$key]:-} ]]; then
+            echo "WHATSAPP_PORT is set but $key is missing from $secrets" >&2
+            exit 1
+        fi
+    done
+    cat >> "$config" <<TOML
+whatsapp_port = $WHATSAPP_PORT
+whatsapp_access_token = $(toml_string "${secret[WHATSAPP_ACCESS_TOKEN]}")
+whatsapp_phone_number_id = $(toml_string "${secret[WHATSAPP_PHONE_NUMBER_ID]}")
+whatsapp_verify_token = $(toml_string "${secret[WHATSAPP_VERIFY_TOKEN]}")
+whatsapp_app_secret = $(toml_string "${secret[WHATSAPP_APP_SECRET]}")
+TOML
+fi
+
+cat >> "$config" <<TOML
 
 [botforge]
 database = "$STATE_DIRECTORY/botforge.db"
 TOML
+
+if [[ -n ${secret[BOTFORGE_ADMIN_PASSWORD]:-} ]]; then
+    echo "admin_password = $(toml_string "${secret[BOTFORGE_ADMIN_PASSWORD]}")" >> "$config"
+fi
 
 exec "$release/.venv/bin/python" -m zoozl --conf "$config"

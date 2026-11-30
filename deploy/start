@@ -17,8 +17,8 @@ toml_string() {
 
 declare -A secret=()
 if [[ -r $secrets ]]; then
-    while IFS='=' read -r key value; do
-        [[ $key =~ ^[A-Z][A-Z0-9_]*$ ]] && secret[$key]=$value
+    while IFS= read -r line; do
+        [[ $line == ?*=* ]] && secret[${line%%=*}]=${line#*=}
     done < "$secrets"
 fi
 

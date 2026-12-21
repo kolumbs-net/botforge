@@ -72,7 +72,13 @@ impl Auth {
             "reader" => Role::Reader,
             other => return Err(format!("unknown role {other}")),
         };
-        Ok(Some(Caller { email: claims.email, role }))
+        // The email is the owner of everything the user builds, so the same
+        // address always maps to the same space.
+        let email = claims.email.trim().to_lowercase();
+        if email.is_empty() {
+            return Err("the token names no user".into());
+        }
+        Ok(Some(Caller { email, role }))
     }
 
     pub fn metadata(&self) -> Value {

@@ -304,4 +304,80 @@ pub(crate) mod tests {
         let r = srv.send("POST", "/mcp", Some(&admin), r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_bots","arguments":[1]}}"#);
         assert_eq!(r.body["error"]["code"], json!(-32602));
     }
+
+    #[test]
+    fn an_endless_header_line_is_cut_off() {
+        let srv = Server::start();
+        let mut s = TcpStream::connect(srv.addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut writer = s.try_clone().unwrap();
+        // One header line of 1 MB with no end: the server must give up at its
+        // head limit instead of buffering until the line ends.
+        thread::spawn(move || {
+            let _ = writer.write_all(b"POST /mcp HTTP/1.1\r\nX-Long: ");
+            let _ = writer.write_all(&vec![b'a'; 1024 * 1024]);
+        });
+        let mut buf = Vec::new();
+        match s.read_to_end(&mut buf) {
+            Ok(_) => {}
+            Err(e) => assert!(
+                !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+                "server still reading an endless header line: {e}"
+            ),
+        }
+    }
+
+    #[test]
+    fn forbidden_calls_change_nothing() {
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        let reader = srv.signer.token("reader");
+        assert!(srv.call(&reader, "create_bot", json!({ "name": "sneaky" })).unwrap_err().contains("forbidden"));
+        assert!(srv.call(&admin, "list_bots", json!({})).unwrap()["bots"].as_array().unwrap().is_empty());
+        let err = srv.call(&reader, "no_such_tool", json!({}));
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn a_running_tool_does_not_hold_other_connections_open() {
+        // A tool runs in a forked child. Connections the server had open when it
+        // forked must still close when the server is done with them, not when
+        // the child exits.
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        srv.call(&admin, "create_bot", json!({ "name": "b" })).unwrap();
+        srv.call(&admin, "define_tool", json!({
+            "bot": "b", "name": "spin", "description": "d",
+            "source": "function handler() while true do end end"
+        }))
+        .unwrap();
+
+        let mut other = TcpStream::connect(srv.addr).unwrap();
+        thread::sleep(std::time::Duration::from_millis(100));
+        let spinner = {
+            let addr = srv.addr;
+            let token = admin.clone();
+            thread::spawn(move || {
+                let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": "test_tool", "arguments": { "bot": "b", "name": "spin" } } }).to_string();
+                let mut s = TcpStream::connect(addr).unwrap();
+                let req = format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                s.write_all(req.as_bytes()).unwrap();
+                let mut out = String::new();
+                let _ = s.read_to_string(&mut out);
+            })
+        };
+        thread::sleep(std::time::Duration::from_millis(300));
+
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let req = format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {admin}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let started = std::time::Instant::now();
+        other.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        other.read_to_string(&mut out).unwrap();
+        let took = started.elapsed();
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(took < std::time::Duration::from_millis(1000), "ping answered but its connection stayed open for {took:?}");
+        spinner.join().unwrap();
+    }
 }

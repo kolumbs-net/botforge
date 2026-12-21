@@ -349,7 +349,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "finding: pcall catches the time-limit error, so a tool can run forever"]
     fn pcall_cannot_swallow_the_time_limit() {
         let src = "function handler() while true do pcall(function() while true do end end) end end";
         let out = run_bounded(src, TIME_LIMIT + Duration::from_secs(4));
@@ -358,7 +357,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "finding: a C function (string pattern backtracking) is never interrupted by the time limit"]
     fn pattern_backtracking_stops_at_the_time_limit() {
         let src = "function handler() return string.find(string.rep('a', 100000), '.-.-.-.-b') end";
         let out = run_bounded(src, TIME_LIMIT + Duration::from_secs(4));
@@ -377,6 +375,7 @@ mod tests {
     fn runtime_errors_carry_their_message() {
         let err = run_src("error('boom')").unwrap_err();
         assert!(err.contains("boom"), "{err}");
+        assert!(!err.contains("stack traceback"), "{err}");
         let err = run_src("return nil + 1").unwrap_err();
         assert!(err.contains("arithmetic"), "{err}");
     }

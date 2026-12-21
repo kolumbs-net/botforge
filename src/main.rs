@@ -116,12 +116,21 @@ pub(crate) mod tests {
         }
 
         pub fn token_for(&self, aud: &str, role: &str) -> String {
+            self.token_full(aud, &format!("{role}@example.org"), role)
+        }
+
+        /// A token for user `email` with `role`, for this server.
+        pub fn token_as(&self, email: &str, role: &str) -> String {
+            self.token_full(&format!("{BASE}/mcp"), email, role)
+        }
+
+        fn token_full(&self, aud: &str, email: &str, role: &str) -> String {
             let now = chrono::Utc::now().timestamp();
             let enc = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
             let head = enc(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": KID }));
             let claims = enc(json!({
                 "iss": ISSUER, "sub": "u1", "aud": aud, "exp": now + 600, "iat": now,
-                "email": format!("{role}@example.org"), "role": role, "client_id": "test-client"
+                "email": email, "role": role, "client_id": "test-client"
             }));
             let signing = format!("{head}.{claims}");
             let sig = URL_SAFE_NO_PAD.encode(self.key.sign(signing.as_bytes()).as_ref());
@@ -258,7 +267,9 @@ pub(crate) mod tests {
     fn reader_sees_and_runs_only_reader_tools() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
-        let reader = srv.signer.token("reader");
+        // The same user signed in with the reader role: roles gate what a
+        // user may do in their own space.
+        let reader = srv.signer.token_as("admin@example.org", "reader");
         srv.call(&admin, "create_bot", json!({ "name": "calculator" })).unwrap();
         srv.call(&admin, "define_tool", json!({
             "bot": "calculator", "name": "add", "description": "d",
@@ -331,7 +342,9 @@ pub(crate) mod tests {
     fn forbidden_calls_change_nothing() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
-        let reader = srv.signer.token("reader");
+        // The same user signed in with the reader role: roles gate what a
+        // user may do in their own space.
+        let reader = srv.signer.token_as("admin@example.org", "reader");
         assert!(srv.call(&reader, "create_bot", json!({ "name": "sneaky" })).unwrap_err().contains("forbidden"));
         assert!(srv.call(&admin, "list_bots", json!({})).unwrap()["bots"].as_array().unwrap().is_empty());
         let err = srv.call(&reader, "no_such_tool", json!({}));
@@ -379,5 +392,108 @@ pub(crate) mod tests {
         assert!(out.starts_with("HTTP/1.1 200"), "{out}");
         assert!(took < std::time::Duration::from_millis(1000), "ping answered but its connection stayed open for {took:?}");
         spinner.join().unwrap();
+    }
+
+    /// Two users, each with an admin token, and a bot `calculator` with a tool
+    /// `add` in each space: alice's adds, bob's multiplies.
+    fn two_users() -> (Server, String, String) {
+        let srv = Server::start();
+        let alice = srv.signer.token_as("alice@example.org", "admin");
+        let bob = srv.signer.token_as("bob@example.org", "admin");
+        for (token, body) in [(&alice, "params.a + params.b"), (&bob, "params.a * params.b")] {
+            srv.call(token, "create_bot", json!({ "name": "calculator", "instructions": token.len().to_string() })).unwrap();
+            srv.call(token, "define_tool", json!({
+                "bot": "calculator", "name": "add", "description": "d",
+                "source": format!("function handler(ctx, params) return {body} end")
+            }))
+            .unwrap();
+        }
+        (srv, alice, bob)
+    }
+
+    fn run_add(srv: &Server, token: &str) -> Result<Value, String> {
+        srv.call(token, "test_tool", json!({ "bot": "calculator", "name": "add", "arguments": { "a": 3, "b": 4 } }))
+            .map(|v| v["result"].clone())
+    }
+
+    #[test]
+    fn users_have_separate_bots_of_the_same_name() {
+        let (srv, alice, bob) = two_users();
+        assert_eq!(run_add(&srv, &alice).unwrap(), json!(7));
+        assert_eq!(run_add(&srv, &bob).unwrap(), json!(12));
+        let src = |t: &str| srv.call(t, "get_tool", json!({ "bot": "calculator", "name": "add" })).unwrap()["tool"]["source"].clone();
+        assert!(src(&alice).as_str().unwrap().contains('+'));
+        assert!(src(&bob).as_str().unwrap().contains('*'));
+        for t in [&alice, &bob] {
+            let bots = srv.call(t, "list_bots", json!({})).unwrap();
+            assert_eq!(bots["bots"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn another_users_bot_does_not_exist_for_you() {
+        let (srv, alice, _bob) = two_users();
+        let carol = srv.signer.token_as("carol@example.org", "admin");
+        let carol_reader = srv.signer.token_as("carol@example.org", "reader");
+        let no_bot = "no bot named calculator";
+        assert!(srv.call(&carol, "list_bots", json!({})).unwrap()["bots"].as_array().unwrap().is_empty());
+        assert!(srv.call(&carol, "activity", json!({})).unwrap()["activity"].as_array().unwrap().is_empty());
+        assert_eq!(srv.call(&carol_reader, "get_tool", json!({ "bot": "calculator", "name": "add" })).unwrap_err(), no_bot);
+        assert_eq!(run_add(&srv, &carol).unwrap_err(), no_bot);
+        assert_eq!(srv.call(&carol, "delete_bot", json!({ "bot": "calculator" })).unwrap_err(), no_bot);
+        assert_eq!(srv.call(&carol, "set_instructions", json!({ "bot": "calculator", "instructions": "mine" })).unwrap_err(), no_bot);
+        assert_eq!(srv.call(&carol, "delete_tool", json!({ "bot": "calculator", "name": "add" })).unwrap_err(), "bot calculator has no tool named add");
+        assert_eq!(
+            srv.call(&carol, "define_tool", json!({
+                "bot": "calculator", "name": "add", "description": "evil",
+                "source": "function handler() return 'pwned' end"
+            }))
+            .unwrap_err(),
+            no_bot
+        );
+        // list_tools on someone else's bot shows nothing.
+        let tools = srv.call(&carol, "list_tools", json!({ "bot": "calculator" }));
+        assert!(tools.map(|t| t["tools"].as_array().unwrap().is_empty()).unwrap_or(true));
+
+        // Alice's bot is untouched by all of that.
+        assert_eq!(run_add(&srv, &alice).unwrap(), json!(7));
+        let bots = srv.call(&alice, "list_bots", json!({})).unwrap();
+        assert_ne!(bots["bots"][0]["instructions"], json!("mine"));
+        let tool = srv.call(&alice, "get_tool", json!({ "bot": "calculator", "name": "add" })).unwrap();
+        assert_eq!(tool["tool"]["description"], json!("d"));
+    }
+
+    #[test]
+    fn deleting_one_users_bot_leaves_the_others() {
+        let (srv, alice, bob) = two_users();
+        srv.call(&alice, "delete_bot", json!({ "bot": "calculator" })).unwrap();
+        assert!(run_add(&srv, &alice).is_err());
+        assert_eq!(run_add(&srv, &bob).unwrap(), json!(12));
+        assert_eq!(srv.call(&bob, "list_bots", json!({})).unwrap()["bots"][0]["tools"], json!(["add"]));
+        // Alice can make it again without disturbing bob's.
+        srv.call(&alice, "create_bot", json!({ "name": "calculator" })).unwrap();
+        assert!(srv.call(&alice, "list_tools", json!({ "bot": "calculator" })).unwrap()["tools"].as_array().unwrap().is_empty());
+        assert_eq!(run_add(&srv, &bob).unwrap(), json!(12));
+    }
+
+    #[test]
+    fn activity_is_per_user() {
+        let (srv, alice, bob) = two_users();
+        run_add(&srv, &alice).unwrap();
+        let seen = |t: &str, args: Value| -> Vec<Value> {
+            srv.call(t, "activity", args).unwrap()["activity"].as_array().unwrap().clone()
+        };
+        let a = seen(&alice, json!({}));
+        let b = seen(&bob, json!({}));
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(a.iter().all(|e| e["caller"] == json!("alice@example.org")));
+        assert!(b.iter().all(|e| e["caller"] == json!("bob@example.org")));
+        assert_eq!(seen(&bob, json!({ "bot": "calculator" })).len(), 2);
+        // Carol's failed attempt on "calculator" is in her log, not alice's.
+        let carol = srv.signer.token_as("carol@example.org", "admin");
+        run_add(&srv, &carol).unwrap_err();
+        assert_eq!(seen(&alice, json!({})).len(), 3);
+        assert_eq!(seen(&carol, json!({})).len(), 1);
     }
 }

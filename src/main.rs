@@ -85,3 +85,223 @@ fn handle(req: &Request, ctx: &Ctx) -> Response {
         None => Response::empty(202),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::io::{Read, Write};
+
+    pub const ISSUER: &str = "https://auth.test";
+    pub const BASE: &str = "https://bots.test/botforge";
+    const KID: &str = "test-key";
+
+    /// A signing key the test trusts, standing in for the sign-in server.
+    pub struct Signer {
+        key: Ed25519KeyPair,
+    }
+
+    impl Signer {
+        pub fn new() -> Self {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+            Self { key: Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap() }
+        }
+
+        pub fn jwks(&self) -> String {
+            let x = URL_SAFE_NO_PAD.encode(self.key.public_key().as_ref());
+            json!({ "keys": [{ "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "kid": KID, "x": x }] }).to_string()
+        }
+
+        pub fn token_for(&self, aud: &str, role: &str) -> String {
+            let now = chrono::Utc::now().timestamp();
+            let enc = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
+            let head = enc(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": KID }));
+            let claims = enc(json!({
+                "iss": ISSUER, "sub": "u1", "aud": aud, "exp": now + 600, "iat": now,
+                "email": format!("{role}@example.org"), "role": role, "client_id": "test-client"
+            }));
+            let signing = format!("{head}.{claims}");
+            let sig = URL_SAFE_NO_PAD.encode(self.key.sign(signing.as_bytes()).as_ref());
+            format!("{signing}.{sig}")
+        }
+
+        pub fn token(&self, role: &str) -> String {
+            self.token_for(&format!("{BASE}/mcp"), role)
+        }
+
+        pub fn auth(&self) -> Auth {
+            let jwks = self.jwks();
+            Auth::new(BASE, Some(ISSUER.into()), |i, a| auth::check::Verifier::with_jwks(i, a, &jwks).unwrap())
+        }
+    }
+
+    struct Server {
+        addr: std::net::SocketAddr,
+        signer: Signer,
+    }
+
+    struct Reply {
+        status: u16,
+        head: String,
+        body: Value,
+    }
+
+    impl Server {
+        fn start() -> Self {
+            let signer = Signer::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ctx = Arc::new(Ctx { store: Mutex::new(Store::open(":memory:").unwrap()), auth: signer.auth() });
+            thread::spawn(move || serve(listener, ctx));
+            Self { addr, signer }
+        }
+
+        fn send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Reply {
+            let mut s = TcpStream::connect(self.addr).unwrap();
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: bots.test\r\nContent-Length: {}\r\n", body.len());
+            if let Some(a) = auth {
+                req.push_str(&format!("Authorization: {a}\r\n"));
+            }
+            req.push_str("\r\n");
+            req.push_str(body);
+            s.write_all(req.as_bytes()).unwrap();
+            let mut raw = String::new();
+            s.read_to_string(&mut raw).unwrap();
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            Reply { status, head: head.to_string(), body: serde_json::from_str(body).unwrap_or(Value::Null) }
+        }
+
+        fn rpc(&self, token: &str, method: &str, params: Value) -> Reply {
+            let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
+            self.send("POST", "/mcp", Some(&format!("Bearer {token}")), &body)
+        }
+
+        /// A tools/call; the tool's structured result, or its error text.
+        fn call(&self, token: &str, tool: &str, args: Value) -> Result<Value, String> {
+            let r = self.rpc(token, "tools/call", json!({ "name": tool, "arguments": args }));
+            assert_eq!(r.status, 200);
+            let res = &r.body["result"];
+            if res["isError"] == json!(false) {
+                Ok(res["structuredContent"].clone())
+            } else {
+                Err(res["content"][0]["text"].as_str().unwrap_or("").to_string())
+            }
+        }
+    }
+
+    #[test]
+    fn calculator_adds_two_and_two_over_http() {
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        let init = srv.rpc(&admin, "initialize", json!({ "protocolVersion": "2025-06-18" }));
+        assert_eq!(init.body["result"]["protocolVersion"], json!("2025-06-18"));
+
+        srv.call(&admin, "create_bot", json!({ "name": "calculator", "instructions": "Does sums." })).unwrap();
+        srv.call(&admin, "define_tool", json!({
+            "bot": "calculator",
+            "name": "add",
+            "description": "Adds a and b",
+            "params": {
+                "type": "object",
+                "properties": { "a": { "type": "number" }, "b": { "type": "number" } },
+                "required": ["a", "b"]
+            },
+            "source": "function handler(ctx, params) return params.a + params.b end"
+        }))
+        .unwrap();
+        let out = srv.call(&admin, "test_tool", json!({ "bot": "calculator", "name": "add", "arguments": { "a": 2, "b": 2 } })).unwrap();
+        assert_eq!(out["result"], json!(4));
+
+        let bots = srv.call(&admin, "list_bots", json!({})).unwrap();
+        assert_eq!(bots["bots"][0]["tools"], json!(["add"]));
+    }
+
+    #[test]
+    fn no_token_gets_401_pointing_at_the_metadata() {
+        let srv = Server::start();
+        let r = srv.send("POST", "/mcp", None, "{}");
+        assert_eq!(r.status, 401);
+        let www = r.head.lines().find(|l| l.to_ascii_lowercase().starts_with("www-authenticate:")).unwrap();
+        assert!(www.contains(&format!("resource_metadata=\"{BASE}/.well-known/oauth-protected-resource\"")), "{www}");
+
+        let meta = srv.send("GET", "/.well-known/oauth-protected-resource", None, "");
+        assert_eq!(meta.status, 200);
+        assert_eq!(meta.body["resource"], json!(format!("{BASE}/mcp")));
+        assert_eq!(meta.body["authorization_servers"], json!([ISSUER]));
+    }
+
+    #[test]
+    fn bad_tokens_get_401() {
+        let srv = Server::start();
+        let other_signer = Signer::new();
+        for header in [
+            "Bearer garbage".to_string(),
+            "Bearer a.b.c".to_string(),
+            format!("Basic {}", srv.signer.token("admin")),
+            format!("Bearer {}", srv.signer.token_for("https://elsewhere.test/mcp", "admin")),
+            format!("Bearer {}", other_signer.token("admin")),
+            format!("Bearer {}", srv.signer.token("owner")),
+        ] {
+            let r = srv.send("POST", "/mcp", Some(&header), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+            assert_eq!(r.status, 401, "{header} was let in");
+            assert!(r.head.contains("error=\"invalid_token\""), "{header}: {}", r.head);
+        }
+        let ok = srv.send("POST", "/mcp", Some(&format!("Bearer {}", srv.signer.token("reader"))), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        assert_eq!(ok.status, 200);
+    }
+
+    #[test]
+    fn reader_sees_and_runs_only_reader_tools() {
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        let reader = srv.signer.token("reader");
+        srv.call(&admin, "create_bot", json!({ "name": "calculator" })).unwrap();
+        srv.call(&admin, "define_tool", json!({
+            "bot": "calculator", "name": "add", "description": "d",
+            "source": "function handler(ctx, params) return 1 end"
+        }))
+        .unwrap();
+
+        let names = |token: &str| -> Vec<String> {
+            let r = srv.rpc(token, "tools/list", json!({}));
+            r.body["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        };
+        let mut seen = names(&reader);
+        seen.sort();
+        assert_eq!(seen, vec!["activity", "get_tool", "list_bots", "list_tools"]);
+        assert_eq!(names(&admin).len(), 10);
+
+        for (tool, args) in [
+            ("test_tool", json!({ "bot": "calculator", "name": "add" })),
+            ("create_bot", json!({ "name": "sneaky" })),
+            ("delete_bot", json!({ "bot": "calculator" })),
+            ("define_tool", json!({ "bot": "calculator", "name": "x", "description": "d", "source": "function handler() end" })),
+        ] {
+            let err = srv.call(&reader, tool, args).unwrap_err();
+            assert!(err.contains("forbidden"), "reader ran {tool}: {err}");
+        }
+        assert_eq!(srv.call(&reader, "list_bots", json!({})).unwrap()["bots"][0]["name"], json!("calculator"));
+        assert!(srv.call(&reader, "get_tool", json!({ "bot": "calculator", "name": "add" })).is_ok());
+    }
+
+    #[test]
+    fn protocol_edges() {
+        let srv = Server::start();
+        let admin = format!("Bearer {}", srv.signer.token("admin"));
+        assert_eq!(srv.send("GET", "/mcp", Some(&admin), "").status, 405);
+        assert_eq!(srv.send("POST", "/elsewhere", Some(&admin), "{}").status, 404);
+        assert_eq!(srv.send("POST", "/mcp", Some(&admin), "not json").status, 400);
+        assert_eq!(srv.send("POST", "/mcp", Some(&admin), "[]").status, 400);
+        let note = srv.send("POST", "/mcp", Some(&admin), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        assert_eq!(note.status, 202);
+        let r = srv.send("POST", "/mcp", Some(&admin), r#"{"jsonrpc":"2.0","id":7,"method":"nope"}"#);
+        assert_eq!(r.body["error"]["code"], json!(-32601));
+        assert_eq!(r.body["id"], json!(7));
+        let r = srv.send("POST", "/mcp", Some(&admin), r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_bots","arguments":[1]}}"#);
+        assert_eq!(r.body["error"]["code"], json!(-32602));
+    }
+}

@@ -213,3 +213,287 @@ fn check_arguments(schema: &Value, args: &Value) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::Role;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const ADD: &str = "function handler(ctx, params) return params.a + params.b end";
+
+    fn admin() -> Caller {
+        Caller { email: "admin@example.org".into(), role: Role::Admin }
+    }
+
+    fn store() -> Mutex<Store> {
+        Mutex::new(Store::open(":memory:").unwrap())
+    }
+
+    fn go(store: &Mutex<Store>, name: &str, args: Value) -> Result<Value, String> {
+        call(name, args.as_object().unwrap(), &admin(), store)
+    }
+
+    fn add_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": { "a": { "type": "number" }, "b": { "type": "number" } },
+            "required": ["a", "b"]
+        })
+    }
+
+    /// A store with bot `calculator` and its tool `add`.
+    fn calculator() -> Mutex<Store> {
+        let s = store();
+        go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
+        go(&s, "define_tool", json!({
+            "bot": "calculator", "name": "add", "description": "a + b",
+            "params": add_schema(), "source": ADD
+        }))
+        .unwrap();
+        s
+    }
+
+    fn define(s: &Mutex<Store>, args: Value) -> Result<Value, String> {
+        let mut full = json!({ "bot": "calculator", "name": "t", "description": "d", "source": ADD });
+        full.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+        go(s, "define_tool", full)
+    }
+
+    fn test_add(s: &Mutex<Store>, arguments: Value) -> Result<Value, String> {
+        go(s, "test_tool", json!({ "bot": "calculator", "name": "add", "arguments": arguments }))
+    }
+
+    #[test]
+    fn define_tool_refuses_source_without_handler() {
+        let s = calculator();
+        let err = define(&s, json!({ "source": "x = 1" })).unwrap_err();
+        assert!(err.contains("handler"), "{err}");
+        let err = define(&s, json!({ "source": "function handler( oops" })).unwrap_err();
+        assert!(err.contains("syntax error"), "{err}");
+        assert!(go(&s, "get_tool", json!({ "bot": "calculator", "name": "t" })).is_err());
+    }
+
+    #[test]
+    fn define_tool_refuses_oversized_source() {
+        let s = calculator();
+        let source = format!("{ADD}\n--{}", "x".repeat(MAX_SOURCE));
+        assert!(define(&s, json!({ "source": source })).unwrap_err().contains("bytes"));
+    }
+
+    #[test]
+    fn bad_names_are_refused() {
+        let s = calculator();
+        let long = "a".repeat(41);
+        for bad in ["", "Add", "1add", "_add", "add-one", "add one", "äd", long.as_str()] {
+            assert!(define(&s, json!({ "name": bad })).is_err(), "tool name {bad:?} accepted");
+            assert!(go(&s, "create_bot", json!({ "name": bad })).is_err(), "bot name {bad:?} accepted");
+        }
+        assert!(define(&s, json!({ "name": "a".repeat(40) })).is_ok());
+        assert!(define(&s, json!({ "name": "a_1" })).is_ok());
+        assert!(go(&s, "create_bot", json!({ "name": 5 })).unwrap_err().contains("must be a string"));
+        assert!(go(&s, "create_bot", json!({})).unwrap_err().contains("required"));
+    }
+
+    #[test]
+    fn params_schema_must_be_an_object_schema() {
+        let s = calculator();
+        for bad in [
+            json!({}),
+            json!({ "type": "array" }),
+            json!({ "type": "object", "properties": [] }),
+            json!({ "type": "object", "required": "a" }),
+            json!({ "type": "object", "required": [1] }),
+            json!("object"),
+        ] {
+            assert!(define(&s, json!({ "params": bad })).is_err(), "schema {bad} accepted");
+        }
+        // Without params the tool takes no arguments.
+        define(&s, json!({ "name": "noargs", "source": "function handler() return 'ok' end" })).unwrap();
+        let out = go(&s, "test_tool", json!({ "bot": "calculator", "name": "noargs" })).unwrap();
+        assert_eq!(out["result"], json!("ok"));
+    }
+
+    #[test]
+    fn define_tool_needs_an_existing_bot() {
+        let s = calculator();
+        let err = define(&s, json!({ "bot": "nobody" })).unwrap_err();
+        assert!(err.contains("no bot named nobody"), "{err}");
+    }
+
+    #[test]
+    fn define_tool_replaces_a_tool_of_the_same_name() {
+        let s = calculator();
+        define(&s, json!({ "name": "add", "params": add_schema(), "source": "function handler(c, p) return p.a * p.b end" })).unwrap();
+        assert_eq!(test_add(&s, json!({ "a": 3, "b": 4 })).unwrap()["result"], json!(12));
+        let tools = go(&s, "list_tools", json!({ "bot": "calculator" })).unwrap();
+        assert_eq!(tools["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_tool_adds_two_and_two() {
+        let s = calculator();
+        let out = test_add(&s, json!({ "a": 2, "b": 2 })).unwrap();
+        assert_eq!(out["result"], json!(4));
+    }
+
+    #[test]
+    fn test_tool_checks_required_arguments() {
+        let s = calculator();
+        let err = test_add(&s, json!({ "a": 2 })).unwrap_err();
+        assert_eq!(err, "argument b is required");
+        let err = test_add(&s, json!({})).unwrap_err();
+        assert!(err.contains("is required"), "{err}");
+        // Omitting arguments altogether is the same as {}.
+        let err = go(&s, "test_tool", json!({ "bot": "calculator", "name": "add" })).unwrap_err();
+        assert!(err.contains("is required"), "{err}");
+    }
+
+    #[test]
+    fn test_tool_checks_top_level_types() {
+        let s = calculator();
+        let err = test_add(&s, json!({ "a": "2", "b": 2 })).unwrap_err();
+        assert_eq!(err, "argument a must be of type number");
+        let err = test_add(&s, json!({ "a": null, "b": 2 })).unwrap_err();
+        assert!(err.contains("must be of type number"), "{err}");
+        let err = test_add(&s, json!([2, 2])).unwrap_err();
+        assert_eq!(err, "arguments must be an object");
+        assert_eq!(test_add(&s, json!({ "a": 1.5, "b": 2 })).unwrap()["result"], json!(3.5));
+        // Extra arguments are passed through, unchecked.
+        assert_eq!(test_add(&s, json!({ "a": 1, "b": 2, "c": "x" })).unwrap()["result"], json!(3));
+    }
+
+    #[test]
+    fn integer_arguments() {
+        let s = calculator();
+        define(&s, json!({
+            "name": "inc",
+            "params": { "type": "object", "properties": { "n": { "type": "integer" } }, "required": ["n"] },
+            "source": "function handler(c, p) return p.n + 1 end"
+        }))
+        .unwrap();
+        let run = |n: Value| go(&s, "test_tool", json!({ "bot": "calculator", "name": "inc", "arguments": { "n": n } }));
+        assert_eq!(run(json!(41)).unwrap()["result"], json!(42));
+        assert!(run(json!(1.5)).unwrap_err().contains("integer"));
+        assert!(run(json!("1")).unwrap_err().contains("integer"));
+    }
+
+    #[test]
+    fn integer_arguments_accept_whole_floats() {
+        let s = calculator();
+        define(&s, json!({
+            "name": "inc",
+            "params": { "type": "object", "properties": { "n": { "type": "integer" } } },
+            "source": "function handler(c, p) return p.n end"
+        }))
+        .unwrap();
+        let out = go(&s, "test_tool", json!({ "bot": "calculator", "name": "inc", "arguments": { "n": 2.0 } }));
+        assert!(out.is_ok(), "{out:?}");
+    }
+
+    #[test]
+    fn test_tool_reports_runtime_errors_with_their_message() {
+        let s = calculator();
+        define(&s, json!({ "name": "boom", "source": "function handler() error('kaput') end" })).unwrap();
+        let err = go(&s, "test_tool", json!({ "bot": "calculator", "name": "boom" })).unwrap_err();
+        assert!(err.starts_with("tool boom failed:"), "{err}");
+        assert!(err.contains("kaput"), "{err}");
+    }
+
+    #[test]
+    fn test_tool_on_missing_tool_or_bot() {
+        let s = calculator();
+        let err = go(&s, "test_tool", json!({ "bot": "calculator", "name": "nope" })).unwrap_err();
+        assert_eq!(err, "bot calculator has no tool named nope");
+        let err = go(&s, "test_tool", json!({ "bot": "nobody", "name": "add" })).unwrap_err();
+        assert_eq!(err, "no bot named nobody");
+    }
+
+    #[test]
+    fn deleting_a_bot_removes_its_tools() {
+        let s = calculator();
+        go(&s, "delete_bot", json!({ "bot": "calculator" })).unwrap();
+        assert!(go(&s, "list_bots", json!({})).unwrap()["bots"].as_array().unwrap().is_empty());
+        go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
+        assert!(go(&s, "list_tools", json!({ "bot": "calculator" })).unwrap()["tools"].as_array().unwrap().is_empty());
+        assert!(test_add(&s, json!({ "a": 2, "b": 2 })).is_err());
+        assert!(go(&s, "delete_bot", json!({ "bot": "calculator2" })).unwrap_err().contains("no bot"));
+    }
+
+    #[test]
+    fn delete_tool_removes_only_that_tool() {
+        let s = calculator();
+        define(&s, json!({ "name": "other" })).unwrap();
+        go(&s, "delete_tool", json!({ "bot": "calculator", "name": "add" })).unwrap();
+        let bots = go(&s, "list_bots", json!({})).unwrap();
+        assert_eq!(bots["bots"][0]["tools"], json!(["other"]));
+        assert!(go(&s, "delete_tool", json!({ "bot": "calculator", "name": "add" })).is_err());
+    }
+
+    #[test]
+    fn create_bot_twice_is_refused() {
+        let s = calculator();
+        let err = go(&s, "create_bot", json!({ "name": "calculator" })).unwrap_err();
+        assert_eq!(err, "bot calculator already exists");
+    }
+
+    #[test]
+    fn activity_logs_successes_and_failures_newest_first() {
+        let s = calculator();
+        go(&s, "create_bot", json!({ "name": "other" })).unwrap();
+        test_add(&s, json!({ "a": 2, "b": 2 })).unwrap();
+        test_add(&s, json!({ "a": 2 })).unwrap_err();
+        let all = go(&s, "activity", json!({})).unwrap()["activity"].clone();
+        let ops: Vec<(&str, bool)> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["op"].as_str().unwrap(), a["ok"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(
+            ops,
+            vec![("test_tool", false), ("test_tool", true), ("create_bot", true), ("define_tool", true), ("create_bot", true)]
+        );
+        assert_eq!(all[0]["detail"], json!("argument b is required"));
+        assert_eq!(all[0]["caller"], json!("admin@example.org"));
+        assert!(all[1]["detail"].as_str().unwrap().contains("→ 4"));
+
+        let mine = go(&s, "activity", json!({ "bot": "other" })).unwrap()["activity"].clone();
+        assert_eq!(mine.as_array().unwrap().len(), 1);
+        assert_eq!(mine[0]["bot"], json!("other"));
+
+        let two = go(&s, "activity", json!({ "limit": 2 })).unwrap()["activity"].clone();
+        assert_eq!(two.as_array().unwrap().len(), 2);
+        assert!(go(&s, "activity", json!({ "limit": -1 })).is_err());
+        assert!(go(&s, "activity", json!({ "bot": "Bad Name" })).is_err());
+    }
+
+    #[test]
+    fn activity_detail_is_bounded() {
+        let s = calculator();
+        define(&s, json!({ "name": "big", "source": "function handler() return string.rep('x', 4 * 1024 * 1024) end" })).unwrap();
+        go(&s, "test_tool", json!({ "bot": "calculator", "name": "big" })).unwrap();
+        let last = go(&s, "activity", json!({ "limit": 1 })).unwrap()["activity"][0]["detail"].clone();
+        let len = last.as_str().unwrap().len();
+        assert!(len < 64 * 1024, "activity detail is {len} bytes");
+    }
+
+    #[test]
+    fn store_is_not_locked_while_a_tool_runs() {
+        let s = Arc::new(calculator());
+        define(&s, json!({ "name": "spin", "source": "function handler() while true do end end" })).unwrap();
+        let runner = {
+            let s = s.clone();
+            thread::spawn(move || go(&s, "test_tool", json!({ "bot": "calculator", "name": "spin" })))
+        };
+        thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        go(&s, "list_bots", json!({})).unwrap();
+        go(&s, "create_bot", json!({ "name": "meanwhile" })).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500), "store blocked for {:?}", started.elapsed());
+        let err = runner.join().unwrap().unwrap_err();
+        assert!(err.contains("time limit"), "{err}");
+    }
+}

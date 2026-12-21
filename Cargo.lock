@@ -47,8 +47,10 @@ name = "botforge"
 version = "0.1.0"
 dependencies = [
  "auth",
+ "base64",
  "chrono",
  "mlua",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

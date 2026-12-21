@@ -85,3 +85,40 @@ impl Auth {
         check::www_authenticate(&self.metadata_url, error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{BASE, Signer};
+
+    #[test]
+    fn roles_come_from_the_token() {
+        let s = Signer::new();
+        let auth = s.auth();
+        let admin = auth.caller(Some(&format!("Bearer {}", s.token("admin")))).unwrap().unwrap();
+        assert_eq!(admin, Caller { email: "admin@example.org".into(), role: Role::Admin });
+        let reader = auth.caller(Some(&format!("Bearer {}", s.token("reader")))).unwrap().unwrap();
+        assert_eq!(reader.role, Role::Reader);
+        assert!(Role::Admin > Role::Reader);
+        let err = auth.caller(Some(&format!("Bearer {}", s.token("Admin")))).unwrap_err();
+        assert!(err.contains("unknown role"), "{err}");
+    }
+
+    #[test]
+    fn audience_is_the_mcp_endpoint() {
+        let s = Signer::new();
+        let auth = s.auth();
+        assert_eq!(auth.resource, format!("{BASE}/mcp"));
+        assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(&format!("{BASE}/mcp/"), "admin")))).is_ok());
+        assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(BASE, "admin")))).is_err());
+    }
+
+    #[test]
+    fn without_an_issuer_every_token_is_refused() {
+        let s = Signer::new();
+        let auth = Auth::new(BASE, None, |_, _| unreachable!());
+        let err = auth.caller(Some(&format!("Bearer {}", s.token("admin")))).unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+        assert_eq!(auth.caller(None), Ok(None));
+    }
+}

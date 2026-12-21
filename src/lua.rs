@@ -149,3 +149,150 @@ fn describe(e: mlua::Error) -> String {
         other => other.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn ctx() -> Value {
+        json!({ "bot": "b", "tool": "t", "caller": "tester@example.org" })
+    }
+
+    fn run_src(body: &str) -> Result<Outcome, String> {
+        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}))
+    }
+
+    /// Runs `source` on its own thread and gives up after `wait`: a sandbox
+    /// that does not stop on its own must fail the test, not hang the suite.
+    fn run_bounded(source: &str, wait: Duration) -> Option<Result<Outcome, String>> {
+        let (tx, rx) = mpsc::channel();
+        let source = source.to_string();
+        thread::spawn(move || {
+            let _ = tx.send(run(&source, &ctx(), &json!({})));
+        });
+        rx.recv_timeout(wait).ok()
+    }
+
+    #[test]
+    fn add_returns_the_sum() {
+        let src = "function handler(ctx, params) return params.a + params.b end";
+        let out = run(src, &ctx(), &json!({ "a": 2, "b": 2 })).unwrap();
+        assert_eq!(out.result, json!(4));
+    }
+
+    #[test]
+    fn ctx_and_print_reach_the_tool() {
+        let out = run_src("print('hi', 1, nil, true) return ctx.bot .. '/' .. ctx.tool .. '/' .. ctx.caller").unwrap();
+        assert_eq!(out.result, json!("b/t/tester@example.org"));
+        assert_eq!(out.output, vec!["hi\t1\tnil\ttrue".to_string()]);
+    }
+
+    #[test]
+    fn tables_come_back_as_json() {
+        let out = run_src("return { ok = true, n = 1.5, list = {1, 2, 3} }").unwrap();
+        assert_eq!(out.result, json!({ "ok": true, "n": 1.5, "list": [1, 2, 3] }));
+    }
+
+    #[test]
+    fn dangerous_globals_are_nil() {
+        for name in [
+            "io", "os", "debug", "package", "require", "load", "loadfile", "dofile", "collectgarbage",
+        ] {
+            let out = run_src(&format!("return {name} == nil")).unwrap();
+            assert_eq!(out.result, json!(true), "{name} is reachable from a tool");
+        }
+    }
+
+    #[test]
+    fn binary_chunks_are_refused() {
+        // A precompiled chunk starts with ESC "Lua"; it must never be loaded.
+        let bytecode = {
+            let lua = Lua::new();
+            let f: Function = lua.load("function handler() return 1 end").into_function().unwrap();
+            f.dump(false)
+        };
+        let source = String::from_utf8_lossy(&bytecode).into_owned();
+        assert!(check(&source).is_err());
+        assert!(check("\x1bLua\x54\x00 garbage").is_err());
+    }
+
+    #[test]
+    fn endless_loop_stops_at_the_time_limit() {
+        let started = Instant::now();
+        let err = run_with_limit("function handler() while true do end end", &ctx(), &json!({}), Duration::from_millis(300))
+            .unwrap_err();
+        assert!(err.contains("time limit"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn endless_loop_at_top_level_stops_in_check() {
+        let started = Instant::now();
+        let err = check("while true do end").unwrap_err();
+        assert!(err.contains("time limit"), "{err}");
+        assert!(started.elapsed() < TIME_LIMIT + Duration::from_secs(2));
+    }
+
+    #[test]
+    #[ignore = "finding: pcall catches the time-limit error, so a tool can run forever"]
+    fn pcall_cannot_swallow_the_time_limit() {
+        let src = "function handler() while true do pcall(function() while true do end end) end end";
+        let out = run_bounded(src, TIME_LIMIT + Duration::from_secs(4));
+        let out = out.expect("tool still running well past the time limit");
+        assert!(out.unwrap_err().contains("time limit"));
+    }
+
+    #[test]
+    #[ignore = "finding: a C function (string pattern backtracking) is never interrupted by the time limit"]
+    fn pattern_backtracking_stops_at_the_time_limit() {
+        let src = "function handler() return string.find(string.rep('a', 100000), '.-.-.-.-b') end";
+        let out = run_bounded(src, TIME_LIMIT + Duration::from_secs(4));
+        assert!(out.is_some(), "tool still running well past the time limit");
+    }
+
+    #[test]
+    fn runaway_memory_stops_at_the_memory_limit() {
+        let err = run_src("return string.rep('x', 64 * 1024 * 1024)").unwrap_err();
+        assert!(err.contains("memory limit"), "{err}");
+        let err = run_src("local t = {} while true do t[#t + 1] = string.rep('x', 1000) .. #t end").unwrap_err();
+        assert!(err.contains("memory limit"), "{err}");
+    }
+
+    #[test]
+    fn runtime_errors_carry_their_message() {
+        let err = run_src("error('boom')").unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        let err = run_src("return nil + 1").unwrap_err();
+        assert!(err.contains("arithmetic"), "{err}");
+    }
+
+    #[test]
+    fn syntax_errors_are_reported() {
+        let err = check("function handler( return 1 end").unwrap_err();
+        assert!(err.starts_with("syntax error"), "{err}");
+    }
+
+    #[test]
+    fn check_requires_a_handler_function() {
+        assert!(check("x = 1").unwrap_err().contains("handler"));
+        assert!(check("handler = 5").unwrap_err().contains("must be a function"));
+        assert!(check("local function handler() end").unwrap_err().contains("handler"));
+        assert!(check("function handler(ctx, params) return 1 end").is_ok());
+    }
+
+    #[test]
+    fn print_output_is_capped() {
+        let out = run_src("for i = 1, 500 do print(string.rep('y', 5000)) end return 1").unwrap();
+        assert_eq!(out.output.len(), MAX_OUTPUT_LINES);
+        assert!(out.output.iter().all(|l| l.len() <= MAX_LINE));
+    }
+
+    #[test]
+    fn non_json_results_are_errors() {
+        let err = run_src("return function() end").unwrap_err();
+        assert!(err.contains("not JSON"), "{err}");
+    }
+}

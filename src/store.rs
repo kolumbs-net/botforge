@@ -1,0 +1,281 @@
+//! SQLite: bots, their tools, and the activity log.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::os::unix::fs::PermissionsExt;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS bots (
+  name         TEXT PRIMARY KEY,
+  instructions TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tools (
+  bot         TEXT NOT NULL REFERENCES bots(name) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  description TEXT NOT NULL,
+  params      TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  updated_by  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (bot, name)
+);
+CREATE TABLE IF NOT EXISTS activity (
+  rowid  INTEGER PRIMARY KEY,
+  ts     TEXT NOT NULL,
+  caller TEXT NOT NULL,
+  op     TEXT NOT NULL,
+  bot    TEXT,
+  ok     INTEGER NOT NULL,
+  detail TEXT NOT NULL
+);
+";
+
+#[derive(Serialize)]
+pub struct Bot {
+    pub name: String,
+    pub instructions: String,
+    pub tools: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Tool {
+    pub bot: String,
+    pub name: String,
+    pub description: String,
+    pub params: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize)]
+pub struct Activity {
+    pub ts: String,
+    pub caller: String,
+    pub op: String,
+    pub bot: Option<String>,
+    pub ok: bool,
+    pub detail: String,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn now() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+fn db_err(e: rusqlite::Error) -> String {
+    e.to_string()
+}
+
+impl Store {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(db_err)?;
+        if path != ":memory:" {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot restrict permissions on {path}: {e}"))?;
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
+        conn.execute_batch(SCHEMA).map_err(db_err)?;
+        Ok(Self { conn })
+    }
+
+    pub fn create_bot(&self, name: &str, instructions: &str) -> Result<(), String> {
+        let ts = now();
+        match self.conn.execute(
+            "INSERT INTO bots (name, instructions, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+            params![name, instructions, ts],
+        ) {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(format!("bot {name} already exists"))
+            }
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
+    pub fn set_instructions(&self, name: &str, instructions: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE bots SET instructions = ?2, updated_at = ?3 WHERE name = ?1",
+                params![name, instructions, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
+    pub fn delete_bot(&self, name: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute("DELETE FROM bots WHERE name = ?1", params![name])
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
+    pub fn bots(&self) -> Result<Vec<Bot>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, instructions, created_at, updated_at FROM bots ORDER BY name")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Bot {
+                    name: r.get(0)?,
+                    instructions: r.get(1)?,
+                    tools: Vec::new(),
+                    created_at: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .map_err(db_err)?;
+        let mut bots = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+        for bot in &mut bots {
+            bot.tools = self.tools(&bot.name)?.into_iter().map(|t| t.name).collect();
+        }
+        Ok(bots)
+    }
+
+    fn bot_exists(&self, name: &str) -> Result<bool, String> {
+        self.conn
+            .query_row("SELECT 1 FROM bots WHERE name = ?1", params![name], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+            .map_err(db_err)
+    }
+
+    /// Add a tool, or replace the one of the same name.
+    pub fn put_tool(
+        &self,
+        bot: &str,
+        name: &str,
+        description: &str,
+        params: &serde_json::Value,
+        source: &str,
+        by: &str,
+    ) -> Result<(), String> {
+        if !self.bot_exists(bot)? {
+            return Err(no_bot(bot));
+        }
+        self.conn
+            .execute(
+                "INSERT INTO tools (bot, name, description, params, source, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(bot, name) DO UPDATE SET
+                   description = ?3, params = ?4, source = ?5, updated_by = ?6, updated_at = ?7",
+                params![bot, name, description, params.to_string(), source, by, now()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_tool(&self, bot: &str, name: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute("DELETE FROM tools WHERE bot = ?1 AND name = ?2", params![bot, name])
+            .map_err(db_err)?;
+        if n == 0 { Err(no_tool(bot, name)) } else { Ok(()) }
+    }
+
+    /// A bot's tools, without their source.
+    pub fn tools(&self, bot: &str) -> Result<Vec<Tool>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT bot, name, description, params, updated_by, updated_at
+                 FROM tools WHERE bot = ?1 ORDER BY name",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![bot], |r| {
+                Ok(Tool {
+                    bot: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    params: parse_params(&r.get::<_, String>(3)?),
+                    source: None,
+                    updated_by: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    pub fn tool(&self, bot: &str, name: &str) -> Result<Tool, String> {
+        self.conn
+            .query_row(
+                "SELECT bot, name, description, params, source, updated_by, updated_at
+                 FROM tools WHERE bot = ?1 AND name = ?2",
+                params![bot, name],
+                |r| {
+                    Ok(Tool {
+                        bot: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        params: parse_params(&r.get::<_, String>(3)?),
+                        source: Some(r.get(4)?),
+                        updated_by: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| {
+                if self.bot_exists(bot).unwrap_or(true) { no_tool(bot, name) } else { no_bot(bot) }
+            })
+    }
+
+    pub fn record(&self, caller: &str, op: &str, bot: Option<&str>, ok: bool, detail: &str) {
+        let _ = self.conn.execute(
+            "INSERT INTO activity (ts, caller, op, bot, ok, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![now(), caller, op, bot, ok, detail],
+        );
+    }
+
+    /// Most recent first.
+    pub fn activity(&self, bot: Option<&str>, limit: u32) -> Result<Vec<Activity>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT ts, caller, op, bot, ok, detail FROM activity
+                 WHERE ?1 IS NULL OR bot = ?1 ORDER BY rowid DESC LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![bot, limit], |r| {
+                Ok(Activity {
+                    ts: r.get(0)?,
+                    caller: r.get(1)?,
+                    op: r.get(2)?,
+                    bot: r.get(3)?,
+                    ok: r.get(4)?,
+                    detail: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+}
+
+fn parse_params(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+}
+
+fn no_bot(name: &str) -> String {
+    format!("no bot named {name}")
+}
+
+fn no_tool(bot: &str, name: &str) -> String {
+    format!("bot {bot} has no tool named {name}")
+}

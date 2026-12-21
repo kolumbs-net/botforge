@@ -154,7 +154,7 @@ fn isolated(limit: Duration, f: impl FnOnce() -> Result<Value, String>) -> Resul
             return Err("cannot start the sandbox".into());
         }
         if pid == 0 {
-            libc::close(read_fd);
+            close_inherited(write_fd);
             let cpu = limit.as_secs() + KILL_GRACE.as_secs() + 1;
             let rl = libc::rlimit { rlim_cur: cpu as libc::rlim_t, rlim_max: (cpu + 1) as libc::rlim_t };
             libc::setrlimit(libc::RLIMIT_CPU, &rl);
@@ -197,6 +197,27 @@ fn isolated(limit: Duration, f: impl FnOnce() -> Result<Value, String>) -> Resul
             (Some(v), _) => Ok(v.clone()),
             (None, Some(e)) => Err(e.to_string()),
             _ => Err("the sandbox crashed".into()),
+        }
+    }
+}
+
+/// In the child: close every descriptor inherited from the server (client
+/// connections, the listener, the database) except stdio and `keep`, so a
+/// running tool holds nothing of the parent's open.
+///
+/// # Safety
+/// Call only in a freshly forked child.
+unsafe fn close_inherited(keep: libc::c_int) {
+    let close_range = |from: libc::c_uint, to: libc::c_uint| unsafe {
+        libc::syscall(libc::SYS_close_range, from, to, 0) == 0
+    };
+    let keep_u = keep as libc::c_uint;
+    let done = (keep_u <= 3 || close_range(3, keep_u - 1)) && close_range(keep_u + 1, libc::c_uint::MAX);
+    if !done {
+        for fd in 3..4096 {
+            if fd != keep {
+                unsafe { libc::close(fd) };
+            }
         }
     }
 }

@@ -124,6 +124,33 @@ fn tools() -> Vec<Tool> {
             destructive: false,
         },
         Tool {
+            name: "set_key",
+            description: "Store an API key (e.g. for a model provider) in your space, or replace the one of the same name. It is kept encrypted and can never be read back over MCP; your bots' model calls use it. Lua tools never see it.",
+            role: Role::Admin,
+            schema: || object(json!({
+                "name": { "type": "string", "description": format!("The key's name, e.g. anthropic: {NAME_RULE}") },
+                "value": { "type": "string", "description": "The key itself" }
+            }), &["name", "value"]),
+            read_only: false,
+            destructive: false,
+        },
+        Tool {
+            name: "list_keys",
+            description: "Your stored API keys: name, last 4 characters and when it was set. Never the keys themselves.",
+            role: Role::Reader,
+            schema: || object(json!({}), &[]),
+            read_only: true,
+            destructive: false,
+        },
+        Tool {
+            name: "delete_key",
+            description: "Delete one of your stored API keys. Cannot be undone.",
+            role: Role::Admin,
+            schema: || object(json!({ "name": { "type": "string" } }), &["name"]),
+            read_only: false,
+            destructive: true,
+        },
+        Tool {
             name: "activity",
             description: "What happened on this server, newest first: bots and tools created, changed, deleted and run, by whom, and whether it worked.",
             role: Role::Reader,

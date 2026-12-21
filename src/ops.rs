@@ -11,6 +11,7 @@ use crate::store::Store;
 
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
+const MAX_KEY: usize = 4096;
 
 pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mutex<Store>) -> Result<Value, String> {
     let a = Args(args);
@@ -80,6 +81,25 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 let outcome = lua::run(&source, &ctx, &arguments).map_err(|e| format!("tool {tool} failed: {e}"))?;
                 let detail = format!("tool {tool}({arguments}) → {}", outcome.result);
                 Ok((serde_json::to_value(outcome).map_err(|e| e.to_string())?, detail))
+            })
+        }
+        "set_key" => {
+            let key = a.name("name")?;
+            let value = a.str("value")?;
+            logged(store, caller, name, None, || {
+                if value.trim().is_empty() || value.len() > MAX_KEY {
+                    return Err(format!("value must be 1 to {MAX_KEY} bytes"));
+                }
+                let last4 = lock().put_key(me, &key, &value)?;
+                Ok((json!({ "set": key, "last4": last4 }), format!("key {key}")))
+            })
+        }
+        "list_keys" => Ok(json!({ "keys": lock().keys(me)? })),
+        "delete_key" => {
+            let key = a.name("name")?;
+            logged(store, caller, name, None, || {
+                lock().delete_key(me, &key)?;
+                Ok((json!({ "deleted": key }), format!("key {key}")))
             })
         }
         "activity" => {

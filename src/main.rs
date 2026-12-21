@@ -2,6 +2,7 @@
 
 mod access;
 mod http;
+mod keys;
 mod lua;
 mod mcp;
 mod ops;
@@ -27,7 +28,10 @@ fn main() {
     let db = var("BOTFORGE_DB", "./botforge-engine.db");
     let addr = var("BOTFORGE_ADDR", "127.0.0.1:9700");
 
-    let store = Store::open(&db).unwrap_or_else(|e| fatal(&format!("cannot open {db}: {e}")));
+    let vault = keys::Vault::from_env().unwrap_or_else(|e| fatal(&e));
+    let store = Store::open(&db)
+        .unwrap_or_else(|e| fatal(&format!("cannot open {db}: {e}")))
+        .with_vault(vault);
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| fatal(&format!("cannot listen on {addr}: {e}")));
     let ctx = Arc::new(Ctx { store: Mutex::new(store), auth: Auth::from_env() });
     serve(listener, ctx);

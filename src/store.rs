@@ -3,6 +3,8 @@
 //! see or touch each other's bots.
 
 use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::keys::Vault;
 use serde::Serialize;
 use std::os::unix::fs::PermissionsExt;
 
@@ -26,6 +28,14 @@ CREATE TABLE IF NOT EXISTS tools (
   updated_at  TEXT NOT NULL,
   PRIMARY KEY (owner, bot, name),
   FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS keys (
+  owner      TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  sealed     BLOB NOT NULL,
+  last4      TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner, name)
 );
 CREATE TABLE IF NOT EXISTS activity (
   rowid  INTEGER PRIMARY KEY,
@@ -70,8 +80,17 @@ pub struct Activity {
     pub detail: String,
 }
 
+/// A stored API key as anyone may see it: never the key itself.
+#[derive(Serialize)]
+pub struct KeyInfo {
+    pub name: String,
+    pub last4: String,
+    pub updated_at: String,
+}
+
 pub struct Store {
     conn: Connection,
+    vault: Option<Vault>,
 }
 
 fn now() -> String {
@@ -91,7 +110,70 @@ impl Store {
         }
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
-        Ok(Self { conn })
+        Ok(Self { conn, vault: None })
+    }
+
+    /// The master key that seals API keys; without one, keys cannot be stored.
+    pub fn with_vault(mut self, vault: Option<Vault>) -> Self {
+        self.vault = vault;
+        self
+    }
+
+    /// Store an API key, sealed with the master key, or replace one of the same name.
+    pub fn put_key(&self, owner: &str, name: &str, value: &str) -> Result<String, String> {
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or("API keys cannot be stored: this server has no master key")?;
+        let sealed = vault.seal(owner, name, value)?;
+        let chars: Vec<char> = value.chars().collect();
+        let last4: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+        self.conn
+            .execute(
+                "INSERT INTO keys (owner, name, sealed, last4, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(owner, name) DO UPDATE SET sealed = ?3, last4 = ?4, updated_at = ?5",
+                params![owner, name, sealed, last4, now()],
+            )
+            .map_err(db_err)?;
+        Ok(last4)
+    }
+
+    pub fn keys(&self, owner: &str) -> Result<Vec<KeyInfo>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, last4, updated_at FROM keys WHERE owner = ?1 ORDER BY name")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![owner], |r| {
+                Ok(KeyInfo { name: r.get(0)?, last4: r.get(1)?, updated_at: r.get(2)? })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    pub fn delete_key(&self, owner: &str, name: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute("DELETE FROM keys WHERE owner = ?1 AND name = ?2", params![owner, name])
+            .map_err(db_err)?;
+        if n == 0 { Err(format!("no key named {name}")) } else { Ok(()) }
+    }
+
+    /// The key itself, for the model calls.
+    #[allow(dead_code)]
+    pub fn key(&self, owner: &str, name: &str) -> Result<String, String> {
+        let vault = self.vault.as_ref().ok_or("this server has no master key")?;
+        let sealed: Vec<u8> = self
+            .conn
+            .query_row(
+                "SELECT sealed FROM keys WHERE owner = ?1 AND name = ?2",
+                params![owner, name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| format!("no key named {name}"))?;
+        vault.open(owner, name, &sealed)
     }
 
     pub fn create_bot(&self, owner: &str, name: &str, instructions: &str) -> Result<(), String> {

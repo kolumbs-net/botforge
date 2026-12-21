@@ -1,16 +1,17 @@
 #!/bin/sh
 # Run botforge in its service slot. The slot provides PORT and
 # STATE_DIRECTORY; the deploy pipeline writes the public URL and the sign-in
-# server's address to the env file beside the releases.
+# server's address to env, and the master key to secrets.env, beside the
+# releases.
 set -eu
 release=$(dirname "$(readlink -f "$0")")
-env_file=$release/../../env
-
-if [ -r "$env_file" ]; then
-    set -a
-    . "$env_file"
-    set +a
-fi
+for env_file in "$release/../../env" "$release/../../secrets.env"; do
+    if [ -r "$env_file" ]; then
+        set -a
+        . "$env_file"
+        set +a
+    fi
+done
 
 # The web server runs on this host and proxies to localhost.
 export BOTFORGE_ADDR="127.0.0.1:${PORT:?PORT is not set}"

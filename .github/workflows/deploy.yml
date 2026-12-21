@@ -47,6 +47,18 @@ jobs:
           printf "BOTFORGE_AUTH_ISSUER='%s'\nBOTFORGE_PUBLIC_URL='%s'\n" "$AUTH_ISSUER" "$PUBLIC_URL" > "$SLOT/env.new"
           mv "$SLOT/env.new" "$SLOT/env"
 
+      # The master key that seals users' API keys: a secret, readable only by
+      # the service through the slot's group.
+      - name: Write secrets
+        env:
+          BOTFORGE_MASTER_KEY: ${{ secrets.BOTFORGE_MASTER_KEY }}
+        run: |
+          test -n "$BOTFORGE_MASTER_KEY" || { echo "set the repository secret BOTFORGE_MASTER_KEY (64 hex characters: openssl rand -hex 32)"; exit 1; }
+          umask 027
+          printf 'BOTFORGE_MASTER_KEY=%s\n' "$BOTFORGE_MASTER_KEY" > "$SLOT/secrets.env.new"
+          chmod 0640 "$SLOT/secrets.env.new"
+          mv -f "$SLOT/secrets.env.new" "$SLOT/secrets.env"
+
       - name: Switch and restart
         run: |
           ln -sfn "$RELEASE" "$SLOT/current.new"

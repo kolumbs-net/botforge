@@ -14,14 +14,15 @@ const MAX_SOURCE: usize = 64 * 1024;
 
 pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mutex<Store>) -> Result<Value, String> {
     let a = Args(args);
+    let me = caller.email.as_str();
     let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
     match name {
-        "list_bots" => Ok(json!({ "bots": lock().bots()? })),
+        "list_bots" => Ok(json!({ "bots": lock().bots(me)? })),
         "create_bot" => {
             let bot = a.name("name")?;
             let instructions = a.opt_str("instructions")?.unwrap_or_default();
             logged(store, caller, name, Some(&bot), || {
-                lock().create_bot(&bot, &instructions)?;
+                lock().create_bot(me, &bot, &instructions)?;
                 Ok((json!({ "created": bot }), String::new()))
             })
         }
@@ -29,14 +30,14 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             let bot = a.name("bot")?;
             let instructions = a.str("instructions")?;
             logged(store, caller, name, Some(&bot), || {
-                lock().set_instructions(&bot, &instructions)?;
+                lock().set_instructions(me, &bot, &instructions)?;
                 Ok((json!({ "updated": bot }), String::new()))
             })
         }
         "delete_bot" => {
             let bot = a.name("bot")?;
             logged(store, caller, name, Some(&bot), || {
-                lock().delete_bot(&bot)?;
+                lock().delete_bot(me, &bot)?;
                 Ok((json!({ "deleted": bot }), String::new()))
             })
         }
@@ -52,17 +53,17 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 }
                 check_schema(&params)?;
                 lua::check(&source)?;
-                lock().put_tool(&bot, &tool, &description, &params, &source, &caller.email)?;
+                lock().put_tool(me, &bot, &tool, &description, &params, &source, &caller.email)?;
                 Ok((json!({ "defined": tool, "bot": bot }), format!("tool {tool}")))
             })
         }
-        "list_tools" => Ok(json!({ "tools": lock().tools(&a.name("bot")?)? })),
-        "get_tool" => Ok(json!({ "tool": lock().tool(&a.name("bot")?, &a.name("name")?)? })),
+        "list_tools" => Ok(json!({ "tools": lock().tools(me, &a.name("bot")?)? })),
+        "get_tool" => Ok(json!({ "tool": lock().tool(me, &a.name("bot")?, &a.name("name")?)? })),
         "delete_tool" => {
             let bot = a.name("bot")?;
             let tool = a.name("name")?;
             logged(store, caller, name, Some(&bot), || {
-                lock().delete_tool(&bot, &tool)?;
+                lock().delete_tool(me, &bot, &tool)?;
                 Ok((json!({ "deleted": tool, "bot": bot }), format!("tool {tool}")))
             })
         }
@@ -71,7 +72,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             let tool = a.name("name")?;
             let arguments = a.opt_value("arguments").unwrap_or_else(|| json!({}));
             logged(store, caller, name, Some(&bot), || {
-                let stored = lock().tool(&bot, &tool)?;
+                let stored = lock().tool(me, &bot, &tool)?;
                 check_arguments(&stored.params, &arguments)?;
                 let ctx = json!({ "bot": bot, "tool": tool, "caller": caller.email });
                 // The lock is not held while the tool runs.
@@ -84,7 +85,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
         "activity" => {
             let bot = a.opt_name("bot")?;
             let limit = a.opt_u32("limit")?.unwrap_or(20).clamp(1, MAX_ACTIVITY);
-            Ok(json!({ "activity": lock().activity(bot.as_deref(), limit)? }))
+            Ok(json!({ "activity": lock().activity(me, bot.as_deref(), limit)? }))
         }
         _ => Err(format!("unknown tool {name}")),
     }
@@ -106,7 +107,7 @@ fn logged(
     store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record(&caller.email, op, bot, ok, &detail);
+        .record(&caller.email, &caller.email, op, bot, ok, &detail);
     outcome.map(|(v, _)| v)
 }
 

@@ -1,4 +1,6 @@
-//! SQLite: bots, their tools, and the activity log.
+//! SQLite: bots, their tools, and the activity log. Every row belongs to one
+//! owner (the signed-in user), and every query is scoped to it: users never
+//! see or touch each other's bots.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -6,23 +8,28 @@ use std::os::unix::fs::PermissionsExt;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS bots (
-  name         TEXT PRIMARY KEY,
+  owner        TEXT NOT NULL,
+  name         TEXT NOT NULL,
   instructions TEXT NOT NULL DEFAULT '',
   created_at   TEXT NOT NULL,
-  updated_at   TEXT NOT NULL
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (owner, name)
 );
 CREATE TABLE IF NOT EXISTS tools (
-  bot         TEXT NOT NULL REFERENCES bots(name) ON DELETE CASCADE,
+  owner       TEXT NOT NULL,
+  bot         TEXT NOT NULL,
   name        TEXT NOT NULL,
   description TEXT NOT NULL,
   params      TEXT NOT NULL,
   source      TEXT NOT NULL,
   updated_by  TEXT NOT NULL,
   updated_at  TEXT NOT NULL,
-  PRIMARY KEY (bot, name)
+  PRIMARY KEY (owner, bot, name),
+  FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS activity (
   rowid  INTEGER PRIMARY KEY,
+  owner  TEXT NOT NULL,
   ts     TEXT NOT NULL,
   caller TEXT NOT NULL,
   op     TEXT NOT NULL,
@@ -87,11 +94,11 @@ impl Store {
         Ok(Self { conn })
     }
 
-    pub fn create_bot(&self, name: &str, instructions: &str) -> Result<(), String> {
+    pub fn create_bot(&self, owner: &str, name: &str, instructions: &str) -> Result<(), String> {
         let ts = now();
         match self.conn.execute(
-            "INSERT INTO bots (name, instructions, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
-            params![name, instructions, ts],
+            "INSERT INTO bots (owner, name, instructions, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![owner, name, instructions, ts],
         ) {
             Ok(_) => Ok(()),
             Err(rusqlite::Error::SqliteFailure(e, _))
@@ -103,32 +110,32 @@ impl Store {
         }
     }
 
-    pub fn set_instructions(&self, name: &str, instructions: &str) -> Result<(), String> {
+    pub fn set_instructions(&self, owner: &str, name: &str, instructions: &str) -> Result<(), String> {
         let n = self
             .conn
             .execute(
-                "UPDATE bots SET instructions = ?2, updated_at = ?3 WHERE name = ?1",
-                params![name, instructions, now()],
+                "UPDATE bots SET instructions = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, instructions, now()],
             )
             .map_err(db_err)?;
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
-    pub fn delete_bot(&self, name: &str) -> Result<(), String> {
+    pub fn delete_bot(&self, owner: &str, name: &str) -> Result<(), String> {
         let n = self
             .conn
-            .execute("DELETE FROM bots WHERE name = ?1", params![name])
+            .execute("DELETE FROM bots WHERE owner = ?1 AND name = ?2", params![owner, name])
             .map_err(db_err)?;
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
-    pub fn bots(&self) -> Result<Vec<Bot>, String> {
+    pub fn bots(&self, owner: &str) -> Result<Vec<Bot>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, instructions, created_at, updated_at FROM bots ORDER BY name")
+            .prepare("SELECT name, instructions, created_at, updated_at FROM bots WHERE owner = ?1 ORDER BY name")
             .map_err(db_err)?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![owner], |r| {
                 Ok(Bot {
                     name: r.get(0)?,
                     instructions: r.get(1)?,
@@ -140,22 +147,24 @@ impl Store {
             .map_err(db_err)?;
         let mut bots = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
         for bot in &mut bots {
-            bot.tools = self.tools(&bot.name)?.into_iter().map(|t| t.name).collect();
+            bot.tools = self.tools(owner, &bot.name)?.into_iter().map(|t| t.name).collect();
         }
         Ok(bots)
     }
 
-    fn bot_exists(&self, name: &str) -> Result<bool, String> {
+    fn bot_exists(&self, owner: &str, name: &str) -> Result<bool, String> {
         self.conn
-            .query_row("SELECT 1 FROM bots WHERE name = ?1", params![name], |_| Ok(()))
+            .query_row("SELECT 1 FROM bots WHERE owner = ?1 AND name = ?2", params![owner, name], |_| Ok(()))
             .optional()
             .map(|r| r.is_some())
             .map_err(db_err)
     }
 
     /// Add a tool, or replace the one of the same name.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_tool(
         &self,
+        owner: &str,
         bot: &str,
         name: &str,
         description: &str,
@@ -163,40 +172,43 @@ impl Store {
         source: &str,
         by: &str,
     ) -> Result<(), String> {
-        if !self.bot_exists(bot)? {
+        if !self.bot_exists(owner, bot)? {
             return Err(no_bot(bot));
         }
         self.conn
             .execute(
-                "INSERT INTO tools (bot, name, description, params, source, updated_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(bot, name) DO UPDATE SET
-                   description = ?3, params = ?4, source = ?5, updated_by = ?6, updated_at = ?7",
-                params![bot, name, description, params.to_string(), source, by, now()],
+                "INSERT INTO tools (owner, bot, name, description, params, source, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(owner, bot, name) DO UPDATE SET
+                   description = ?4, params = ?5, source = ?6, updated_by = ?7, updated_at = ?8",
+                params![owner, bot, name, description, params.to_string(), source, by, now()],
             )
             .map_err(db_err)?;
         Ok(())
     }
 
-    pub fn delete_tool(&self, bot: &str, name: &str) -> Result<(), String> {
+    pub fn delete_tool(&self, owner: &str, bot: &str, name: &str) -> Result<(), String> {
         let n = self
             .conn
-            .execute("DELETE FROM tools WHERE bot = ?1 AND name = ?2", params![bot, name])
+            .execute(
+                "DELETE FROM tools WHERE owner = ?1 AND bot = ?2 AND name = ?3",
+                params![owner, bot, name],
+            )
             .map_err(db_err)?;
         if n == 0 { Err(no_tool(bot, name)) } else { Ok(()) }
     }
 
     /// A bot's tools, without their source.
-    pub fn tools(&self, bot: &str) -> Result<Vec<Tool>, String> {
+    pub fn tools(&self, owner: &str, bot: &str) -> Result<Vec<Tool>, String> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT bot, name, description, params, updated_by, updated_at
-                 FROM tools WHERE bot = ?1 ORDER BY name",
+                 FROM tools WHERE owner = ?1 AND bot = ?2 ORDER BY name",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![bot], |r| {
+            .query_map(params![owner, bot], |r| {
                 Ok(Tool {
                     bot: r.get(0)?,
                     name: r.get(1)?,
@@ -211,12 +223,12 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
-    pub fn tool(&self, bot: &str, name: &str) -> Result<Tool, String> {
+    pub fn tool(&self, owner: &str, bot: &str, name: &str) -> Result<Tool, String> {
         self.conn
             .query_row(
                 "SELECT bot, name, description, params, source, updated_by, updated_at
-                 FROM tools WHERE bot = ?1 AND name = ?2",
-                params![bot, name],
+                 FROM tools WHERE owner = ?1 AND bot = ?2 AND name = ?3",
+                params![owner, bot, name],
                 |r| {
                     Ok(Tool {
                         bot: r.get(0)?,
@@ -232,30 +244,30 @@ impl Store {
             .optional()
             .map_err(db_err)?
             .ok_or_else(|| {
-                if self.bot_exists(bot).unwrap_or(true) { no_tool(bot, name) } else { no_bot(bot) }
+                if self.bot_exists(owner, bot).unwrap_or(true) { no_tool(bot, name) } else { no_bot(bot) }
             })
     }
 
     /// Log an event; a long detail is cut to [`MAX_DETAIL`] bytes.
-    pub fn record(&self, caller: &str, op: &str, bot: Option<&str>, ok: bool, detail: &str) {
+    pub fn record(&self, owner: &str, caller: &str, op: &str, bot: Option<&str>, ok: bool, detail: &str) {
         let detail = clip(detail, MAX_DETAIL);
         let _ = self.conn.execute(
-            "INSERT INTO activity (ts, caller, op, bot, ok, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![now(), caller, op, bot, ok, detail],
+            "INSERT INTO activity (owner, ts, caller, op, bot, ok, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![owner, now(), caller, op, bot, ok, detail],
         );
     }
 
     /// Most recent first.
-    pub fn activity(&self, bot: Option<&str>, limit: u32) -> Result<Vec<Activity>, String> {
+    pub fn activity(&self, owner: &str, bot: Option<&str>, limit: u32) -> Result<Vec<Activity>, String> {
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT ts, caller, op, bot, ok, detail FROM activity
-                 WHERE ?1 IS NULL OR bot = ?1 ORDER BY rowid DESC LIMIT ?2",
+                 WHERE owner = ?1 AND (?2 IS NULL OR bot = ?2) ORDER BY rowid DESC LIMIT ?3",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![bot, limit], |r| {
+            .query_map(params![owner, bot, limit], |r| {
                 Ok(Activity {
                     ts: r.get(0)?,
                     caller: r.get(1)?,

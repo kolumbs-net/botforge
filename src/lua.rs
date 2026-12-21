@@ -11,7 +11,7 @@ use mlua::chunk::ChunkMode;
 use mlua::serde::SerializeOptions;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 pub const TIME_LIMIT: Duration = Duration::from_secs(2);
@@ -94,7 +94,7 @@ impl Sandbox {
 
 /// Check that `source` loads and defines `handler`, without calling it.
 pub fn check(source: &str) -> Result<(), String> {
-    Sandbox::new(TIME_LIMIT)?.load(source).map(|_| ())
+    isolated(TIME_LIMIT, || Sandbox::new(TIME_LIMIT)?.load(source).map(|_| json!(null))).map(|_| ())
 }
 
 /// Call the tool's `handler(ctx, params)` and return what it gave back.
@@ -104,21 +104,130 @@ pub fn run(source: &str, ctx: &Value, params: &Value) -> Result<Outcome, String>
 
 fn run_with_limit(source: &str, ctx: &Value, params: &Value, limit: Duration) -> Result<Outcome, String> {
     let started = Instant::now();
-    let sandbox = Sandbox::new(limit)?;
-    let handler = sandbox.load(source)?;
-    let ctx = to_lua(&sandbox.lua, ctx)?;
-    let params = to_lua(&sandbox.lua, params)?;
-    let value: LuaValue = handler.call((ctx, params)).map_err(describe)?;
-    let result = match value {
-        LuaValue::String(s) => Value::String(s.to_string_lossy()),
-        LuaValue::Nil => Value::Null,
-        other => sandbox
-            .lua
-            .from_value::<Value>(other)
-            .map_err(|e| format!("handler returned something that is not JSON: {}", describe(e)))?,
-    };
-    let output = sandbox.output.borrow().clone();
-    Ok(Outcome { result, output, duration_ms: started.elapsed().as_millis() })
+    let v = isolated(limit, || {
+        let sandbox = Sandbox::new(limit)?;
+        let handler = sandbox.load(source)?;
+        let ctx = to_lua(&sandbox.lua, ctx)?;
+        let params = to_lua(&sandbox.lua, params)?;
+        let value: LuaValue = handler.call((ctx, params)).map_err(describe)?;
+        let result = match value {
+            LuaValue::String(s) => Value::String(s.to_string_lossy()),
+            LuaValue::Nil => Value::Null,
+            other => sandbox
+                .lua
+                .from_value::<Value>(other)
+                .map_err(|e| format!("handler returned something that is not JSON: {}", describe(e)))?,
+        };
+        let output = sandbox.output.borrow().clone();
+        Ok(json!({ "result": result, "output": output }))
+    })?;
+    let output = v["output"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Ok(Outcome { result: v["result"].clone(), output, duration_ms: started.elapsed().as_millis() })
+}
+
+/// How long past the limit a sandbox may take before it is killed. Within the
+/// limit the instruction hook stops ordinary Lua code with a readable error;
+/// the kill catches what the hook cannot: code that keeps catching that error
+/// with `pcall`, and long-running C functions such as pattern matching.
+const KILL_GRACE: Duration = Duration::from_secs(1);
+
+/// Run `f` in a forked child process and return what it produced. The child is
+/// killed once `limit` plus [`KILL_GRACE`] has passed, and the kernel stops it
+/// on CPU time as well, so no tool can outlive its limit.
+fn isolated(limit: Duration, f: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
+    let mut fds = [0; 2];
+    // SAFETY: plain POSIX calls. The child only runs the Lua sandbox, writes its
+    // answer to the pipe and leaves with `_exit`, touching no state shared
+    // with the parent's other threads.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return Err("cannot start the sandbox".into());
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let pid = libc::fork();
+        if pid < 0 {
+            libc::close(read_fd);
+            libc::close(write_fd);
+            return Err("cannot start the sandbox".into());
+        }
+        if pid == 0 {
+            libc::close(read_fd);
+            let cpu = limit.as_secs() + KILL_GRACE.as_secs() + 1;
+            let rl = libc::rlimit { rlim_cur: cpu as libc::rlim_t, rlim_max: (cpu + 1) as libc::rlim_t };
+            libc::setrlimit(libc::RLIMIT_CPU, &rl);
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err("the sandbox crashed".into()));
+            let text = match answer {
+                Ok(v) => json!({ "ok": v }),
+                Err(e) => json!({ "err": e }),
+            }
+            .to_string();
+            let mut rest = text.as_bytes();
+            while !rest.is_empty() {
+                let n = libc::write(write_fd, rest.as_ptr().cast(), rest.len());
+                if n <= 0 {
+                    break;
+                }
+                rest = &rest[n as usize..];
+            }
+            libc::_exit(0);
+        }
+        libc::close(write_fd);
+        let collected = collect(read_fd, Instant::now() + limit + KILL_GRACE);
+        libc::close(read_fd);
+        if collected.is_none() {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let mut status = 0;
+        libc::waitpid(pid, &mut status, 0);
+        let Some(bytes) = collected else {
+            return Err("time limit reached".into());
+        };
+        if libc::WIFSIGNALED(status) {
+            return Err(match libc::WTERMSIG(status) {
+                libc::SIGXCPU | libc::SIGKILL => "time limit reached".into(),
+                sig => format!("the sandbox crashed (signal {sig})"),
+            });
+        }
+        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| "the sandbox crashed".to_string())?;
+        match (answer.get("ok"), answer.get("err").and_then(Value::as_str)) {
+            (Some(v), _) => Ok(v.clone()),
+            (None, Some(e)) => Err(e.to_string()),
+            _ => Err("the sandbox crashed".into()),
+        }
+    }
+}
+
+/// Everything the child writes until it closes the pipe, or `None` if the
+/// deadline comes first.
+fn collect(fd: libc::c_int, deadline: Instant) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` and `buf` outlive the calls.
+        let ready = unsafe { libc::poll(&mut pfd, 1, left.as_millis().clamp(1, i32::MAX as u128) as i32) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Some(out);
+        }
+        if ready == 0 {
+            continue;
+        }
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        match n {
+            0 => return Some(out),
+            n if n > 0 => out.extend_from_slice(&buf[..n as usize]),
+            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => return Some(out),
+        }
+    }
 }
 
 fn to_lua(lua: &Lua, v: &Value) -> Result<LuaValue, String> {
@@ -144,7 +253,10 @@ fn describe(e: mlua::Error) -> String {
     match e {
         mlua::Error::MemoryError(_) => "memory limit reached".into(),
         mlua::Error::SyntaxError { message, .. } => format!("syntax error: {message}"),
-        mlua::Error::RuntimeError(m) => m,
+        mlua::Error::RuntimeError(m) => match m.split_once("\nstack traceback:") {
+            Some((message, _)) => message.to_string(),
+            None => m,
+        },
         mlua::Error::CallbackError { cause, .. } => describe((*cause).clone()),
         other => other.to_string(),
     }

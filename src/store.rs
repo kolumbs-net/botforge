@@ -236,7 +236,9 @@ impl Store {
             })
     }
 
+    /// Log an event; a long detail is cut to [`MAX_DETAIL`] bytes.
     pub fn record(&self, caller: &str, op: &str, bot: Option<&str>, ok: bool, detail: &str) {
+        let detail = clip(detail, MAX_DETAIL);
         let _ = self.conn.execute(
             "INSERT INTO activity (ts, caller, op, bot, ok, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![now(), caller, op, bot, ok, detail],
@@ -266,6 +268,16 @@ impl Store {
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
+}
+
+pub const MAX_DETAIL: usize = 2000;
+
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let cut = (0..=max).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    format!("{}… ({} bytes)", &s[..cut], s.len())
 }
 
 fn parse_params(s: &str) -> serde_json::Value {

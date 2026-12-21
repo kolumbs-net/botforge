@@ -49,6 +49,7 @@ dependencies = [
  "auth",
  "base64",
  "chrono",
+ "libc",
  "mlua",
  "ring",
  "rusqlite",

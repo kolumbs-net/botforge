@@ -60,7 +60,8 @@ pub fn read_request(stream: &TcpStream) -> Result<Request, String> {
     let mut head = 0;
     let mut next_line = |reader: &mut BufReader<&TcpStream>, line: &mut String| -> Result<(), String> {
         line.clear();
-        let n = reader.read_line(line).map_err(|e| e.to_string())?;
+        let left = (MAX_HEAD + 1).saturating_sub(head) as u64;
+        let n = reader.by_ref().take(left).read_line(line).map_err(|e| e.to_string())?;
         head += n;
         if n == 0 || head > MAX_HEAD {
             return Err("bad request head".into());

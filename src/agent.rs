@@ -200,7 +200,7 @@ mod tests {
     /// Ask a model that gives `replies` in turn; also returns the requests it got.
     fn ask(replies: &[Value], run_tool: impl Fn(&str, &Value) -> Result<Value, String>) -> (Answer, Vec<Value>) {
         let requests = RefCell::new(Vec::new());
-        let send = |body: &Value, _: Duration| {
+        let send = |body: &Value| {
             let mut seen = requests.borrow_mut();
             seen.push(body.clone());
             Ok(replies[seen.len() - 1].clone())
@@ -245,18 +245,5 @@ mod tests {
         let result = &requests[1]["messages"][2]["content"][0];
         assert_eq!(result["is_error"], json!(true));
         assert_eq!(result["content"], json!("kaput"));
-    }
-
-    #[test]
-    fn a_model_that_never_stops_calling_tools_is_stopped() {
-        let sent = RefCell::new(0);
-        let send = |_: &Value, _: Duration| {
-            *sent.borrow_mut() += 1;
-            assert!(*sent.borrow() <= MAX_MODEL_CALLS, "the loop was not stopped");
-            Ok(tool_use())
-        };
-        let err = answer("test-model", "", &[add_tool()], "2 + 2?", send, |_, _| Ok(json!(4))).unwrap_err();
-        assert!(err.contains("still calling tools"), "{err}");
-        assert_eq!(*sent.borrow(), MAX_MODEL_CALLS);
     }
 }

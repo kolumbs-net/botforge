@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn rotate_reseals_keys_from_the_previous_master_key() {
-        let dir = std::path::Path::new("/tmp/claude-0/s/048531593156/scratchpad").join(format!("rotate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("botforge-rotate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keys.db");
         let path = path.to_str().unwrap();

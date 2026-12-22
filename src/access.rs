@@ -2,8 +2,14 @@
 //! one sign-in server (OAuth 2.1, checked offline with `auth::check`), and the
 //! token's role decides which tools the caller may use.
 
+use std::sync::Arc;
+
 use auth::check::{self, Verifier};
-use serde_json::Value;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -90,6 +96,39 @@ impl Auth {
     pub fn www_authenticate(&self, error: Option<&str>) -> String {
         check::www_authenticate(&self.metadata_url, error)
     }
+}
+
+/// Sign-in layer in front of the MCP endpoint: without a token the client is
+/// told where to sign in (401 + `WWW-Authenticate`); with a valid one the
+/// caller travels on the request to the MCP handler.
+pub async fn require_caller(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
+    let header_value = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    // Verifying may fetch the sign-in server's keys, a blocking call.
+    let checker = auth.clone();
+    let checked = tokio::task::spawn_blocking(move || checker.caller(header_value.as_deref()))
+        .await
+        .unwrap_or_else(|e| Err(format!("sign-in check failed: {e}")));
+    match checked {
+        Ok(Some(caller)) => {
+            req.extensions_mut().insert(caller);
+            next.run(req).await
+        }
+        Ok(None) => unauthorized(&auth, None, "sign-in required"),
+        Err(e) => unauthorized(&auth, Some("invalid_token"), &e),
+    }
+}
+
+fn unauthorized(auth: &Auth, error: Option<&str>, message: &str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, auth.www_authenticate(error))],
+        axum::Json(json!({ "error": message })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

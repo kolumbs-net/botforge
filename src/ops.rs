@@ -1,8 +1,13 @@
 //! What each MCP tool does. Every call gets the caller and its arguments and
-//! returns a JSON result or an error message for the caller to read.
+//! returns a JSON result or an error message for the caller to read. Each
+//! tool's arguments are a struct here; the MCP layer publishes their JSON
+//! Schema from the same structs, so what is advertised is what is parsed.
 
 use std::sync::Mutex;
 
+use rmcp::schemars::{self, JsonSchema};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::access::Caller;
@@ -16,65 +21,168 @@ const MAX_KEY: usize = 4096;
 /// characters would give most of it away.
 const MIN_KEY_CHARS: usize = 20;
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoArgs {}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBot {
+    /// The bot's name: lowercase letters, digits and _, starting with a letter (at most 40)
+    pub name: String,
+    /// The bot's instructions (system prompt)
+    #[serde(default)]
+    pub instructions: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetInstructions {
+    pub bot: String,
+    pub instructions: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotRef {
+    pub bot: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefineTool {
+    pub bot: String,
+    /// The tool's name: lowercase letters, digits and _, starting with a letter (at most 40)
+    pub name: String,
+    /// What the tool does, for whoever calls it
+    pub description: String,
+    /// JSON Schema of the arguments, with "type": "object"; default: no arguments
+    #[serde(default)]
+    pub params: Option<Map<String, Value>>,
+    /// Lua 5.4 source that defines a global function handler(ctx, params) and returns the
+    /// result: a string, a number, a boolean or a table (sent back as JSON). params is a table
+    /// of the call's arguments; ctx has bot, tool and caller. Available: the table, string,
+    /// math and utf8 libraries and print (its lines come back from test_tool). Not available:
+    /// files, the operating system, the network, require or load. Each call has a fresh
+    /// state, at most 16 MB of memory and 2 seconds.
+    pub source: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ToolRef {
+    pub bot: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TestTool {
+    pub bot: String,
+    pub name: String,
+    /// The tool's arguments, matching its params schema
+    #[serde(default)]
+    pub arguments: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetKey {
+    /// The key's name, e.g. anthropic: lowercase letters, digits and _, starting with a letter (at most 40)
+    pub name: String,
+    /// The key itself, at least 20 characters
+    pub value: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeyRef {
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Activity {
+    /// Only this bot's activity
+    #[serde(default)]
+    pub bot: Option<String>,
+    /// How many (default 20, at most 200)
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mutex<Store>) -> Result<Value, String> {
-    let a = Args(args);
     let me = caller.email.as_str();
     let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
     match name {
-        "list_bots" => Ok(json!({ "bots": lock().bots(me)? })),
+        "list_bots" => {
+            let NoArgs {} = parse(args)?;
+            Ok(json!({ "bots": lock().bots(me)? }))
+        }
         "create_bot" => {
-            let bot = a.name("name")?;
-            let instructions = a.opt_str("instructions")?.unwrap_or_default();
+            let a: CreateBot = parse(args)?;
+            let bot = checked("name", a.name)?;
             logged(store, caller, name, Some(&bot), || {
-                lock().create_bot(me, &bot, &instructions)?;
+                lock().create_bot(me, &bot, &a.instructions)?;
                 Ok((json!({ "created": bot }), String::new()))
             })
         }
         "set_instructions" => {
-            let bot = a.name("bot")?;
-            let instructions = a.str("instructions")?;
+            let a: SetInstructions = parse(args)?;
+            let bot = checked("bot", a.bot)?;
             logged(store, caller, name, Some(&bot), || {
-                lock().set_instructions(me, &bot, &instructions)?;
+                lock().set_instructions(me, &bot, &a.instructions)?;
                 Ok((json!({ "updated": bot }), String::new()))
             })
         }
         "delete_bot" => {
-            let bot = a.name("bot")?;
+            let a: BotRef = parse(args)?;
+            let bot = checked("bot", a.bot)?;
             logged(store, caller, name, Some(&bot), || {
                 lock().delete_bot(me, &bot)?;
                 Ok((json!({ "deleted": bot }), String::new()))
             })
         }
         "define_tool" => {
-            let bot = a.name("bot")?;
-            let tool = a.name("name")?;
-            let description = a.str("description")?;
-            let source = a.str("source")?;
-            let params = a.opt_value("params").unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let a: DefineTool = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            let tool = checked("name", a.name)?;
+            let params = a
+                .params
+                .map(Value::Object)
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
             logged(store, caller, name, Some(&bot), || {
-                if source.len() > MAX_SOURCE {
+                if a.source.len() > MAX_SOURCE {
                     return Err(format!("source is over {MAX_SOURCE} bytes"));
                 }
                 check_schema(&params)?;
-                lua::check(&source)?;
-                lock().put_tool(me, &bot, &tool, &description, &params, &source, &caller.email)?;
+                lua::check(&a.source)?;
+                lock().put_tool(me, &bot, &tool, &a.description, &params, &a.source, &caller.email)?;
                 Ok((json!({ "defined": tool, "bot": bot }), format!("tool {tool}")))
             })
         }
-        "list_tools" => Ok(json!({ "tools": lock().tools(me, &a.name("bot")?)? })),
-        "get_tool" => Ok(json!({ "tool": lock().tool(me, &a.name("bot")?, &a.name("name")?)? })),
+        "list_tools" => {
+            let a: BotRef = parse(args)?;
+            Ok(json!({ "tools": lock().tools(me, &checked("bot", a.bot)?)? }))
+        }
+        "get_tool" => {
+            let a: ToolRef = parse(args)?;
+            Ok(json!({ "tool": lock().tool(me, &checked("bot", a.bot)?, &checked("name", a.name)?)? }))
+        }
         "delete_tool" => {
-            let bot = a.name("bot")?;
-            let tool = a.name("name")?;
+            let a: ToolRef = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            let tool = checked("name", a.name)?;
             logged(store, caller, name, Some(&bot), || {
                 lock().delete_tool(me, &bot, &tool)?;
                 Ok((json!({ "deleted": tool, "bot": bot }), format!("tool {tool}")))
             })
         }
         "test_tool" => {
-            let bot = a.name("bot")?;
-            let tool = a.name("name")?;
-            let arguments = a.opt_value("arguments").unwrap_or_else(|| json!({}));
+            let a: TestTool = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            let tool = checked("name", a.name)?;
+            let arguments = Value::Object(a.arguments.unwrap_or_default());
             logged(store, caller, name, Some(&bot), || {
                 let stored = lock().tool(me, &bot, &tool)?;
                 check_arguments(&stored.params, &arguments)?;
@@ -87,27 +195,32 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             })
         }
         "set_key" => {
-            let key = a.name("name")?;
-            let value = a.str("value")?;
+            let a: SetKey = parse(args)?;
+            let key = checked("name", a.name)?;
             logged(store, caller, name, None, || {
-                if value.trim().chars().count() < MIN_KEY_CHARS || value.len() > MAX_KEY {
+                if a.value.trim().chars().count() < MIN_KEY_CHARS || a.value.len() > MAX_KEY {
                     return Err(format!("a key must be at least {MIN_KEY_CHARS} characters and at most {MAX_KEY} bytes"));
                 }
-                let last4 = lock().put_key(me, &key, &value)?;
+                let last4 = lock().put_key(me, &key, &a.value)?;
                 Ok((json!({ "set": key, "last4": last4 }), format!("key {key}")))
             })
         }
-        "list_keys" => Ok(json!({ "keys": lock().keys(me)? })),
+        "list_keys" => {
+            let NoArgs {} = parse(args)?;
+            Ok(json!({ "keys": lock().keys(me)? }))
+        }
         "delete_key" => {
-            let key = a.name("name")?;
+            let a: KeyRef = parse(args)?;
+            let key = checked("name", a.name)?;
             logged(store, caller, name, None, || {
                 lock().delete_key(me, &key)?;
                 Ok((json!({ "deleted": key }), format!("key {key}")))
             })
         }
         "activity" => {
-            let bot = a.opt_name("bot")?;
-            let limit = a.opt_u32("limit")?.unwrap_or(20).clamp(1, MAX_ACTIVITY);
+            let a: Activity = parse(args)?;
+            let bot = a.bot.map(|b| checked("bot", b)).transpose()?;
+            let limit = a.limit.unwrap_or(20).clamp(1, MAX_ACTIVITY);
             Ok(json!({ "activity": lock().activity(me, bot.as_deref(), limit)? }))
         }
         _ => Err(format!("unknown tool {name}")),
@@ -134,48 +247,17 @@ fn logged(
     outcome.map(|(v, _)| v)
 }
 
-struct Args<'a>(&'a Map<String, Value>);
+fn parse<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, String> {
+    serde_json::from_value(Value::Object(args.clone())).map_err(|e| format!("invalid arguments: {e}"))
+}
 
-impl Args<'_> {
-    fn opt_str(&self, key: &str) -> Result<Option<String>, String> {
-        match self.0.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(format!("{key} must be a string")),
-        }
-    }
-
-    fn str(&self, key: &str) -> Result<String, String> {
-        self.opt_str(key)?.ok_or_else(|| format!("{key} is required"))
-    }
-
-    fn opt_name(&self, key: &str) -> Result<Option<String>, String> {
-        match self.opt_str(key)? {
-            None => Ok(None),
-            Some(s) if valid_name(&s) => Ok(Some(s)),
-            Some(s) => Err(format!(
-                "{key} {s:?} is not a valid name: lowercase letters, digits and _, starting with a letter, at most 40"
-            )),
-        }
-    }
-
-    fn name(&self, key: &str) -> Result<String, String> {
-        self.opt_name(key)?.ok_or_else(|| format!("{key} is required"))
-    }
-
-    fn opt_value(&self, key: &str) -> Option<Value> {
-        self.0.get(key).filter(|v| !v.is_null()).cloned()
-    }
-
-    fn opt_u32(&self, key: &str) -> Result<Option<u32>, String> {
-        match self.0.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => v
-                .as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .map(Some)
-                .ok_or_else(|| format!("{key} must be a positive integer")),
-        }
+fn checked(field: &str, name: String) -> Result<String, String> {
+    if valid_name(&name) {
+        Ok(name)
+    } else {
+        Err(format!(
+            "{field} {name:?} is not a valid name: lowercase letters, digits and _, starting with a letter, at most 40"
+        ))
     }
 }
 

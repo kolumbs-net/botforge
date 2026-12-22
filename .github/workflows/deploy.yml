@@ -52,10 +52,18 @@ jobs:
       - name: Write secrets
         env:
           BOTFORGE_MASTER_KEY: ${{ secrets.BOTFORGE_MASTER_KEY }}
+          # Set only while rotating: the old master key, so keys sealed with it
+          # are sealed again with the new one at start.
+          BOTFORGE_MASTER_KEY_PREVIOUS: ${{ secrets.BOTFORGE_MASTER_KEY_PREVIOUS }}
         run: |
           test -n "$BOTFORGE_MASTER_KEY" || { echo "set the repository secret BOTFORGE_MASTER_KEY (64 hex characters: openssl rand -hex 32)"; exit 1; }
           umask 027
-          printf 'BOTFORGE_MASTER_KEY=%s\n' "$BOTFORGE_MASTER_KEY" > "$SLOT/secrets.env.new"
+          {
+            printf 'BOTFORGE_MASTER_KEY=%s\n' "$BOTFORGE_MASTER_KEY"
+            if [ -n "$BOTFORGE_MASTER_KEY_PREVIOUS" ]; then
+              printf 'BOTFORGE_MASTER_KEY_PREVIOUS=%s\n' "$BOTFORGE_MASTER_KEY_PREVIOUS"
+            fi
+          } > "$SLOT/secrets.env.new"
           chmod 0640 "$SLOT/secrets.env.new"
           mv -f "$SLOT/secrets.env.new" "$SLOT/secrets.env"
 

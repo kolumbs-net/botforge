@@ -475,4 +475,19 @@ mod tests {
         let s = Store::open(":memory:").unwrap();
         assert!(s.put_key("alice", "k", "sk-1234").unwrap_err().contains("master key"));
     }
+
+    #[test]
+    fn rotate_reseals_keys_from_the_previous_master_key() {
+        let dir = std::path::Path::new("/tmp/claude-0/s/048531593156/scratchpad").join(format!("rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.db");
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        Store::open(path).unwrap().with_vault(vault("ab")).put_key("alice", "k", "sk-old-sealed-key-1234").unwrap();
+        let rotating = Vault::from_hex(&"cd".repeat(32)).unwrap().with_previous(&"ab".repeat(32)).unwrap();
+        assert_eq!(Store::open(path).unwrap().with_vault(Some(rotating)).rotate().unwrap(), (1, 0));
+        assert_eq!(Store::open(path).unwrap().with_vault(vault("cd")).key("alice", "k").unwrap(), "sk-old-sealed-key-1234");
+        assert!(Store::open(path).unwrap().with_vault(vault("ab")).key("alice", "k").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -571,13 +571,13 @@ pub(crate) mod tests {
         let srv = Server::start();
         let alice = srv.signer.token_as("alice@example.org", "admin");
         let bob = srv.signer.token_as("bob@example.org", "admin");
-        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "alice-key-aaaa" })).unwrap();
-        srv.call(&bob, "set_key", json!({ "name": "anthropic", "value": "bob-key-bbbb" })).unwrap();
+        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "sk-alice-key-0000-aaaa" })).unwrap();
+        srv.call(&bob, "set_key", json!({ "name": "anthropic", "value": "sk-bob-key-00000-bbbb" })).unwrap();
         let last4 = |t: &str| srv.call(t, "list_keys", json!({})).unwrap()["keys"].clone();
         assert_eq!(last4(&alice)[0]["last4"], json!("aaaa"));
         assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
 
-        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "alice-key-cccc" })).unwrap();
+        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "sk-alice-key-0000-cccc" })).unwrap();
         assert_eq!(last4(&alice).as_array().unwrap().len(), 1);
         assert_eq!(last4(&alice)[0]["last4"], json!("cccc"));
         assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
@@ -610,12 +610,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_short_key_is_not_revealed_by_last4() {
+    fn set_key_refuses_a_key_shorter_than_20_characters() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
-        let set = srv.call(&admin, "set_key", json!({ "name": "pin", "value": "4711" })).unwrap();
-        let list = srv.call(&admin, "list_keys", json!({})).unwrap();
-        assert!(!set.to_string().contains("4711") && !list.to_string().contains("4711"), "{set} {list}");
+        assert!(srv.call(&admin, "set_key", json!({ "name": "pin", "value": "x".repeat(19) })).is_err());
+        assert!(srv.call(&admin, "list_keys", json!({})).unwrap()["keys"].as_array().unwrap().is_empty());
     }
 
     #[test]

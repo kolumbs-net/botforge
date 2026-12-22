@@ -49,10 +49,25 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 ";
 
+/// Changes to the schema since the first release, in order. A database records
+/// how many it has had in `user_version`; a new one gets them all. Add new
+/// ones at the end and never edit one that has shipped.
+const MIGRATIONS: &[&str] = &[
+    // 1: what a bot thinks with: a provider, its model, and which of the
+    // owner's keys to use. Empty until chosen.
+    "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+     ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT '';
+     ALTER TABLE bots ADD COLUMN key_name TEXT NOT NULL DEFAULT ''",
+];
+
 #[derive(Serialize)]
 pub struct Bot {
     pub name: String,
     pub instructions: String,
+    /// What it thinks with; all empty until chosen with set_model.
+    pub provider: String,
+    pub model: String,
+    pub key: String,
     pub tools: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -101,6 +116,30 @@ fn db_err(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
+const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at";
+
+fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
+    Ok(Bot {
+        name: r.get(0)?,
+        instructions: r.get(1)?,
+        provider: r.get(2)?,
+        model: r.get(3)?,
+        key: r.get(4)?,
+        tools: Vec::new(),
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+    })
+}
+
+fn migrate(conn: &Connection) -> Result<(), String> {
+    let done: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db_err)?;
+    for (i, step) in MIGRATIONS.iter().enumerate().skip(done as usize) {
+        conn.execute_batch(&format!("BEGIN; {step}; PRAGMA user_version = {}; COMMIT;", i + 1))
+            .map_err(|e| format!("database migration {} failed: {e}", i + 1))?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(db_err)?;
@@ -110,6 +149,7 @@ impl Store {
         }
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        migrate(&conn)?;
         Ok(Self { conn, vault: None })
     }
 
@@ -193,7 +233,6 @@ impl Store {
     }
 
     /// The key itself, for the model calls.
-    #[allow(dead_code)]
     pub fn key(&self, owner: &str, name: &str) -> Result<String, String> {
         let vault = self.vault.as_ref().ok_or("this server has no master key")?;
         let sealed: Vec<u8> = self
@@ -236,6 +275,31 @@ impl Store {
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
+    pub fn set_model(&self, owner: &str, name: &str, provider: &str, model: &str, key: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE bots SET provider = ?3, model = ?4, key_name = ?5, updated_at = ?6
+                 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, provider, model, key, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
+    /// One bot, without its tool names.
+    pub fn bot(&self, owner: &str, name: &str) -> Result<Bot, String> {
+        self.conn
+            .query_row(
+                &format!("SELECT {BOT_COLUMNS} FROM bots WHERE owner = ?1 AND name = ?2"),
+                params![owner, name],
+                bot_row,
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| no_bot(name))
+    }
+
     pub fn delete_bot(&self, owner: &str, name: &str) -> Result<(), String> {
         let n = self
             .conn
@@ -247,19 +311,9 @@ impl Store {
     pub fn bots(&self, owner: &str) -> Result<Vec<Bot>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, instructions, created_at, updated_at FROM bots WHERE owner = ?1 ORDER BY name")
+            .prepare(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE owner = ?1 ORDER BY name"))
             .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![owner], |r| {
-                Ok(Bot {
-                    name: r.get(0)?,
-                    instructions: r.get(1)?,
-                    tools: Vec::new(),
-                    created_at: r.get(2)?,
-                    updated_at: r.get(3)?,
-                })
-            })
-            .map_err(db_err)?;
+        let rows = stmt.query_map(params![owner], bot_row).map_err(db_err)?;
         let mut bots = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
         for bot in &mut bots {
             bot.tools = self.tools(owner, &bot.name)?.into_iter().map(|t| t.name).collect();
@@ -478,7 +532,7 @@ mod tests {
 
     #[test]
     fn rotate_reseals_keys_from_the_previous_master_key() {
-        let dir = std::path::Path::new("/tmp/claude-0/s/048531593156/scratchpad").join(format!("rotate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("botforge-rotate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("keys.db");
         let path = path.to_str().unwrap();
@@ -488,6 +542,41 @@ mod tests {
         assert_eq!(Store::open(path).unwrap().with_vault(Some(rotating)).rotate().unwrap(), (1, 0));
         assert_eq!(Store::open(path).unwrap().with_vault(vault("cd")).key("alice", "k").unwrap(), "sk-old-sealed-key-1234");
         assert!(Store::open(path).unwrap().with_vault(vault("ab")).key("alice", "k").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_database_from_the_first_release_is_migrated_once() {
+        let dir = std::env::temp_dir().join(format!("botforge-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bots.db");
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        // The bots table as first released: no provider, model or key_name, user_version 0.
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE bots (
+                   owner        TEXT NOT NULL,
+                   name         TEXT NOT NULL,
+                   instructions TEXT NOT NULL DEFAULT '',
+                   created_at   TEXT NOT NULL,
+                   updated_at   TEXT NOT NULL,
+                   PRIMARY KEY (owner, name)
+                 );
+                 INSERT INTO bots VALUES ('alice', 'calculator', 'Does sums.', '2026-12-22', '2026-12-22');",
+            )
+            .unwrap();
+        let s = Store::open(path).unwrap();
+        let bot = s.bot("alice", "calculator").unwrap();
+        assert_eq!((bot.instructions.as_str(), bot.provider.as_str()), ("Does sums.", ""));
+        s.set_model("alice", "calculator", "openai", "test-model", "work").unwrap();
+        drop(s);
+        let s = Store::open(path).unwrap();
+        let bot = s.bot("alice", "calculator").unwrap();
+        assert_eq!(bot.instructions, "Does sums.");
+        assert_eq!((bot.provider.as_str(), bot.model.as_str(), bot.key.as_str()), ("openai", "test-model", "work"));
+        drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

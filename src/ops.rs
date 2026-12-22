@@ -11,12 +11,15 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::access::Caller;
+use crate::agent;
 use crate::lua;
-use crate::store::Store;
+use crate::provider::Provider;
+use crate::store::{Store, Tool};
 
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_KEY: usize = 4096;
+const MAX_MESSAGE: usize = 100_000;
 /// Real API keys are long; a short value is a mistake, and its last 4
 /// characters would give most of it away.
 const MIN_KEY_CHARS: usize = 20;
@@ -83,6 +86,26 @@ pub struct TestTool {
     /// The tool's arguments, matching its params schema
     #[serde(default)]
     pub arguments: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetModel {
+    pub bot: String,
+    pub provider: Provider,
+    /// The provider's own id for the model, e.g. claude-haiku-5-5 at anthropic
+    pub model: String,
+    /// Which of your stored keys to use; default: the one named after the provider
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AskBot {
+    pub bot: String,
+    /// What to ask or tell the bot. Each message stands alone: the bot does not remember earlier ones.
+    pub message: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -185,13 +208,60 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             let arguments = Value::Object(a.arguments.unwrap_or_default());
             logged(store, caller, name, Some(&bot), || {
                 let stored = lock().tool(me, &bot, &tool)?;
-                check_arguments(&stored.params, &arguments)?;
-                let ctx = json!({ "bot": bot, "tool": tool, "caller": caller.email });
                 // The lock is not held while the tool runs.
-                let source = stored.source.unwrap_or_default();
-                let outcome = lua::run(&source, &ctx, &arguments).map_err(|e| format!("tool {tool} failed: {e}"))?;
+                let outcome = run_tool(&stored, &arguments, caller)?;
                 let detail = format!("tool {tool}({arguments}) → {}", outcome.result);
                 Ok((serde_json::to_value(outcome).map_err(|e| e.to_string())?, detail))
+            })
+        }
+        "set_model" => {
+            let a: SetModel = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            let provider = a.provider.name();
+            let key = checked("key", a.key.unwrap_or_else(|| provider.into()))?;
+            logged(store, caller, name, Some(&bot), || {
+                if !valid_model(&a.model) {
+                    return Err(format!("{:?} is not a model id", a.model));
+                }
+                lock().set_model(me, &bot, provider, &a.model, &key)?;
+                let detail = format!("{provider} {} with key {key}", a.model);
+                Ok((json!({ "updated": bot, "provider": provider, "model": a.model, "key": key }), detail))
+            })
+        }
+        "ask_bot" => {
+            let a: AskBot = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            logged(store, caller, name, Some(&bot), || {
+                if a.message.trim().is_empty() || a.message.len() > MAX_MESSAGE {
+                    return Err(format!("message must be 1 to {MAX_MESSAGE} bytes"));
+                }
+                // Everything is read first; the lock is not held while the bot thinks.
+                let (stored, provider, tools, key) = {
+                    let store = lock();
+                    let stored = store.bot(me, &bot)?;
+                    let provider = Provider::from_name(&stored.provider)
+                        .ok_or_else(|| format!("bot {bot} has no model yet: choose one with set_model"))?;
+                    let tools = store.tools(me, &bot)?;
+                    let key = store
+                        .key(me, &stored.key)
+                        .map_err(|e| format!("{e}: store your {} API key with set_key as {}", provider.name(), stored.key))?;
+                    (stored, provider, tools, key)
+                };
+                let answer = agent::answer(
+                    provider,
+                    &stored.model,
+                    &stored.instructions,
+                    &tools,
+                    &a.message,
+                    |body| provider.call(&key, body),
+                    |tool, arguments| {
+                        let stored = lock().tool(me, &bot, tool)?;
+                        run_tool(&stored, arguments, caller).map(|o| o.result)
+                    },
+                )?;
+                let used: Vec<&str> = answer.tool_calls.iter().map(|c| c.tool.as_str()).collect();
+                let detail = format!("{:?} → {:?} (tools: {})", a.message, answer.answer, used.join(", "));
+                Ok((serde_json::to_value(answer).map_err(|e| e.to_string())?, detail))
             })
         }
         "set_key" => {
@@ -225,6 +295,21 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
         }
         _ => Err(format!("unknown tool {name}")),
     }
+}
+
+/// Run a stored tool in the sandbox, after checking the arguments.
+fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
+    check_arguments(&tool.params, arguments)?;
+    let ctx = json!({ "bot": tool.bot, "tool": tool.name, "caller": caller.email });
+    let source = tool.source.as_deref().unwrap_or_default();
+    lua::run(source, &ctx, arguments).map_err(|e| format!("tool {} failed: {e}", tool.name))
+}
+
+/// Shaped like a model id of any provider, e.g. `claude-haiku-5-5` or
+/// `mistralai/some-model:free`.
+fn valid_model(s: &str) -> bool {
+    (1..=200).contains(&s.len())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':' | '@'))
 }
 
 /// Run a change and write it to the activity log, whether it worked or not.
@@ -602,5 +687,24 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500), "store blocked for {:?}", started.elapsed());
         let err = runner.join().unwrap().unwrap_err();
         assert!(err.contains("time limit"), "{err}");
+    }
+
+    #[test]
+    fn ask_bot_needs_a_model_your_own_key_and_your_own_bot() {
+        let vault = crate::keys::Vault::from_hex(&"ab".repeat(32)).unwrap();
+        let s = Mutex::new(Store::open(":memory:").unwrap().with_vault(Some(vault)));
+        go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
+        // No call gets as far as the network: nobody here has a key.
+        let ask = json!({ "bot": "calculator", "message": "2 + 2?" });
+        let err = go(&s, "ask_bot", ask.clone()).unwrap_err();
+        assert!(err.contains("no model yet") && err.contains("set_model"), "{err}");
+
+        go(&s, "set_model", json!({ "bot": "calculator", "provider": "openai", "model": "test-model" })).unwrap();
+        let err = go(&s, "ask_bot", ask.clone()).unwrap_err();
+        assert!(err.contains("set_key as openai"), "{err}");
+
+        let other = Caller { email: "other@example.org".into(), role: Role::Admin };
+        let err = call("ask_bot", ask.as_object().unwrap(), &other, &s).unwrap_err();
+        assert_eq!(err, "no bot named calculator");
     }
 }

@@ -124,10 +124,12 @@ dependencies = [
  "ring",
  "rmcp",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tower",
+ "ureq",
 ]
 
 [[package]]

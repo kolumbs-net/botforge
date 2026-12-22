@@ -1,0 +1,493 @@
+//! SQLite: bots, their tools, and the activity log. Every row belongs to one
+//! owner (the signed-in user), and every query is scoped to it: users never
+//! see or touch each other's bots.
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::keys::Vault;
+use serde::Serialize;
+use std::os::unix::fs::PermissionsExt;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS bots (
+  owner        TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  instructions TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (owner, name)
+);
+CREATE TABLE IF NOT EXISTS tools (
+  owner       TEXT NOT NULL,
+  bot         TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  description TEXT NOT NULL,
+  params      TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  updated_by  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (owner, bot, name),
+  FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS keys (
+  owner      TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  sealed     BLOB NOT NULL,
+  last4      TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (owner, name)
+);
+CREATE TABLE IF NOT EXISTS activity (
+  rowid  INTEGER PRIMARY KEY,
+  owner  TEXT NOT NULL,
+  ts     TEXT NOT NULL,
+  caller TEXT NOT NULL,
+  op     TEXT NOT NULL,
+  bot    TEXT,
+  ok     INTEGER NOT NULL,
+  detail TEXT NOT NULL
+);
+";
+
+#[derive(Serialize)]
+pub struct Bot {
+    pub name: String,
+    pub instructions: String,
+    pub tools: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Tool {
+    pub bot: String,
+    pub name: String,
+    pub description: String,
+    pub params: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
+#[derive(Serialize)]
+pub struct Activity {
+    pub ts: String,
+    pub caller: String,
+    pub op: String,
+    pub bot: Option<String>,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// A stored API key as anyone may see it: never the key itself.
+#[derive(Serialize)]
+pub struct KeyInfo {
+    pub name: String,
+    pub last4: String,
+    pub updated_at: String,
+}
+
+pub struct Store {
+    conn: Connection,
+    vault: Option<Vault>,
+}
+
+fn now() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+fn db_err(e: rusqlite::Error) -> String {
+    e.to_string()
+}
+
+impl Store {
+    pub fn open(path: &str) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(db_err)?;
+        if path != ":memory:" {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("cannot restrict permissions on {path}: {e}"))?;
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
+        conn.execute_batch(SCHEMA).map_err(db_err)?;
+        Ok(Self { conn, vault: None })
+    }
+
+    /// The master key that seals API keys; without one, keys cannot be stored.
+    pub fn with_vault(mut self, vault: Option<Vault>) -> Self {
+        self.vault = vault;
+        self
+    }
+
+    /// Store an API key, sealed with the master key, or replace one of the same name.
+    pub fn put_key(&self, owner: &str, name: &str, value: &str) -> Result<String, String> {
+        let vault = self
+            .vault
+            .as_ref()
+            .ok_or("API keys cannot be stored: this server has no master key")?;
+        let sealed = vault.seal(owner, name, value)?;
+        let chars: Vec<char> = value.chars().collect();
+        let last4: String = chars[chars.len().saturating_sub(4)..].iter().collect();
+        self.conn
+            .execute(
+                "INSERT INTO keys (owner, name, sealed, last4, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(owner, name) DO UPDATE SET sealed = ?3, last4 = ?4, updated_at = ?5",
+                params![owner, name, sealed, last4, now()],
+            )
+            .map_err(db_err)?;
+        Ok(last4)
+    }
+
+    pub fn keys(&self, owner: &str) -> Result<Vec<KeyInfo>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, last4, updated_at FROM keys WHERE owner = ?1 ORDER BY name")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![owner], |r| {
+                Ok(KeyInfo { name: r.get(0)?, last4: r.get(1)?, updated_at: r.get(2)? })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    pub fn delete_key(&self, owner: &str, name: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute("DELETE FROM keys WHERE owner = ?1 AND name = ?2", params![owner, name])
+            .map_err(db_err)?;
+        if n == 0 { Err(format!("no key named {name}")) } else { Ok(()) }
+    }
+
+    /// Seal again with the current master key every key that only the
+    /// previous one opens. Returns how many were sealed again and how many
+    /// opened with neither (left as they are).
+    pub fn rotate(&self) -> Result<(usize, usize), String> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Ok((0, 0));
+        };
+        let rows: Vec<(String, String, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare("SELECT owner, name, sealed FROM keys").map_err(db_err)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?;
+            rows.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        let (mut rotated, mut unreadable) = (0, 0);
+        for (owner, name, sealed) in rows {
+            if vault.open_current(&owner, &name, &sealed).is_ok() {
+                continue;
+            }
+            let Ok(plain) = vault.open(&owner, &name, &sealed) else {
+                unreadable += 1;
+                continue;
+            };
+            let resealed = vault.seal(&owner, &name, &plain)?;
+            self.conn
+                .execute(
+                    "UPDATE keys SET sealed = ?3 WHERE owner = ?1 AND name = ?2",
+                    params![owner, name, resealed],
+                )
+                .map_err(db_err)?;
+            rotated += 1;
+        }
+        Ok((rotated, unreadable))
+    }
+
+    /// The key itself, for the model calls.
+    #[allow(dead_code)]
+    pub fn key(&self, owner: &str, name: &str) -> Result<String, String> {
+        let vault = self.vault.as_ref().ok_or("this server has no master key")?;
+        let sealed: Vec<u8> = self
+            .conn
+            .query_row(
+                "SELECT sealed FROM keys WHERE owner = ?1 AND name = ?2",
+                params![owner, name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| format!("no key named {name}"))?;
+        vault.open(owner, name, &sealed)
+    }
+
+    pub fn create_bot(&self, owner: &str, name: &str, instructions: &str) -> Result<(), String> {
+        let ts = now();
+        match self.conn.execute(
+            "INSERT INTO bots (owner, name, instructions, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![owner, name, instructions, ts],
+        ) {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(format!("bot {name} already exists"))
+            }
+            Err(e) => Err(db_err(e)),
+        }
+    }
+
+    pub fn set_instructions(&self, owner: &str, name: &str, instructions: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE bots SET instructions = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, instructions, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
+    pub fn delete_bot(&self, owner: &str, name: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute("DELETE FROM bots WHERE owner = ?1 AND name = ?2", params![owner, name])
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
+    pub fn bots(&self, owner: &str) -> Result<Vec<Bot>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT name, instructions, created_at, updated_at FROM bots WHERE owner = ?1 ORDER BY name")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![owner], |r| {
+                Ok(Bot {
+                    name: r.get(0)?,
+                    instructions: r.get(1)?,
+                    tools: Vec::new(),
+                    created_at: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .map_err(db_err)?;
+        let mut bots = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+        for bot in &mut bots {
+            bot.tools = self.tools(owner, &bot.name)?.into_iter().map(|t| t.name).collect();
+        }
+        Ok(bots)
+    }
+
+    fn bot_exists(&self, owner: &str, name: &str) -> Result<bool, String> {
+        self.conn
+            .query_row("SELECT 1 FROM bots WHERE owner = ?1 AND name = ?2", params![owner, name], |_| Ok(()))
+            .optional()
+            .map(|r| r.is_some())
+            .map_err(db_err)
+    }
+
+    /// Add a tool, or replace the one of the same name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_tool(
+        &self,
+        owner: &str,
+        bot: &str,
+        name: &str,
+        description: &str,
+        params: &serde_json::Value,
+        source: &str,
+        by: &str,
+    ) -> Result<(), String> {
+        if !self.bot_exists(owner, bot)? {
+            return Err(no_bot(bot));
+        }
+        self.conn
+            .execute(
+                "INSERT INTO tools (owner, bot, name, description, params, source, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(owner, bot, name) DO UPDATE SET
+                   description = ?4, params = ?5, source = ?6, updated_by = ?7, updated_at = ?8",
+                params![owner, bot, name, description, params.to_string(), source, by, now()],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_tool(&self, owner: &str, bot: &str, name: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM tools WHERE owner = ?1 AND bot = ?2 AND name = ?3",
+                params![owner, bot, name],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_tool(bot, name)) } else { Ok(()) }
+    }
+
+    /// A bot's tools, without their source.
+    pub fn tools(&self, owner: &str, bot: &str) -> Result<Vec<Tool>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT bot, name, description, params, updated_by, updated_at
+                 FROM tools WHERE owner = ?1 AND bot = ?2 ORDER BY name",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![owner, bot], |r| {
+                Ok(Tool {
+                    bot: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    params: parse_params(&r.get::<_, String>(3)?),
+                    source: None,
+                    updated_by: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    pub fn tool(&self, owner: &str, bot: &str, name: &str) -> Result<Tool, String> {
+        self.conn
+            .query_row(
+                "SELECT bot, name, description, params, source, updated_by, updated_at
+                 FROM tools WHERE owner = ?1 AND bot = ?2 AND name = ?3",
+                params![owner, bot, name],
+                |r| {
+                    Ok(Tool {
+                        bot: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        params: parse_params(&r.get::<_, String>(3)?),
+                        source: Some(r.get(4)?),
+                        updated_by: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| {
+                if self.bot_exists(owner, bot).unwrap_or(true) { no_tool(bot, name) } else { no_bot(bot) }
+            })
+    }
+
+    /// Log an event; a long detail is cut to [`MAX_DETAIL`] bytes.
+    pub fn record(&self, owner: &str, caller: &str, op: &str, bot: Option<&str>, ok: bool, detail: &str) {
+        let detail = clip(detail, MAX_DETAIL);
+        let _ = self.conn.execute(
+            "INSERT INTO activity (owner, ts, caller, op, bot, ok, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![owner, now(), caller, op, bot, ok, detail],
+        );
+    }
+
+    /// Most recent first.
+    pub fn activity(&self, owner: &str, bot: Option<&str>, limit: u32) -> Result<Vec<Activity>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT ts, caller, op, bot, ok, detail FROM activity
+                 WHERE owner = ?1 AND (?2 IS NULL OR bot = ?2) ORDER BY rowid DESC LIMIT ?3",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![owner, bot, limit], |r| {
+                Ok(Activity {
+                    ts: r.get(0)?,
+                    caller: r.get(1)?,
+                    op: r.get(2)?,
+                    bot: r.get(3)?,
+                    ok: r.get(4)?,
+                    detail: r.get(5)?,
+                })
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+}
+
+pub const MAX_DETAIL: usize = 2000;
+
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let cut = (0..=max).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    format!("{}… ({} bytes)", &s[..cut], s.len())
+}
+
+fn parse_params(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+}
+
+fn no_bot(name: &str) -> String {
+    format!("no bot named {name}")
+}
+
+fn no_tool(bot: &str, name: &str) -> String {
+    format!("bot {bot} has no tool named {name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault(byte: &str) -> Option<Vault> {
+        Some(Vault::from_hex(&byte.repeat(32)).unwrap())
+    }
+
+    #[test]
+    fn keys_are_stored_sealed_and_read_back_per_owner() {
+        let s = Store::open(":memory:").unwrap().with_vault(vault("ab"));
+        assert_eq!(s.put_key("alice", "anthropic", "sk-alice-1111").unwrap(), "1111");
+        s.put_key("bob", "anthropic", "sk-bob-2222").unwrap();
+        assert_eq!(s.key("alice", "anthropic").unwrap(), "sk-alice-1111");
+        assert_eq!(s.key("bob", "anthropic").unwrap(), "sk-bob-2222");
+        assert!(s.key("carol", "anthropic").is_err());
+        let raw: Vec<u8> = s
+            .conn
+            .query_row("SELECT sealed FROM keys WHERE owner = 'alice'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("sk-alice"));
+        s.put_key("alice", "anthropic", "sk-alice-3333").unwrap();
+        assert_eq!(s.key("alice", "anthropic").unwrap(), "sk-alice-3333");
+    }
+
+    #[test]
+    fn a_sealed_key_moved_to_another_owner_does_not_open() {
+        let s = Store::open(":memory:").unwrap().with_vault(vault("ab"));
+        s.put_key("alice", "anthropic", "sk-alice-1111").unwrap();
+        s.put_key("bob", "anthropic", "sk-bob-2222").unwrap();
+        s.conn
+            .execute("UPDATE keys SET sealed = (SELECT sealed FROM keys WHERE owner = 'alice') WHERE owner = 'bob'", [])
+            .unwrap();
+        assert!(s.key("bob", "anthropic").is_err());
+    }
+
+    #[test]
+    fn a_different_master_key_cannot_read_stored_keys() {
+        let dir = std::env::temp_dir().join(format!("botforge-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.db");
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        Store::open(path).unwrap().with_vault(vault("ab")).put_key("alice", "k", "sk-1234").unwrap();
+        let err = Store::open(path).unwrap().with_vault(vault("cd")).key("alice", "k").unwrap_err();
+        assert!(err.contains("master key"), "{err}");
+        assert_eq!(Store::open(path).unwrap().with_vault(vault("ab")).key("alice", "k").unwrap(), "sk-1234");
+        assert!(Store::open(path).unwrap().key("alice", "k").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_vault_keys_are_refused() {
+        let s = Store::open(":memory:").unwrap();
+        assert!(s.put_key("alice", "k", "sk-1234").unwrap_err().contains("master key"));
+    }
+
+    #[test]
+    fn rotate_reseals_keys_from_the_previous_master_key() {
+        let dir = std::path::Path::new("/tmp/claude-0/s/048531593156/scratchpad").join(format!("rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.db");
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        Store::open(path).unwrap().with_vault(vault("ab")).put_key("alice", "k", "sk-old-sealed-key-1234").unwrap();
+        let rotating = Vault::from_hex(&"cd".repeat(32)).unwrap().with_previous(&"ab".repeat(32)).unwrap();
+        assert_eq!(Store::open(path).unwrap().with_vault(Some(rotating)).rotate().unwrap(), (1, 0));
+        assert_eq!(Store::open(path).unwrap().with_vault(vault("cd")).key("alice", "k").unwrap(), "sk-old-sealed-key-1234");
+        assert!(Store::open(path).unwrap().with_vault(vault("ab")).key("alice", "k").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

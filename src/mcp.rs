@@ -1,0 +1,149 @@
+//! The MCP server, on rmcp (Streamable HTTP, stateless, JSON responses). The
+//! signed-in caller comes from the sign-in layer in front (`access`); a caller
+//! sees and may call only the tools their role allows. Tool calls run on the
+//! blocking pool: the store is SQLite and tools run in a forked sandbox.
+
+use std::sync::{Arc, Mutex};
+
+use rmcp::handler::server::common::schema_for_type;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, InitializeResult,
+    JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, Tool, ToolAnnotations,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
+
+use crate::access::{Caller, Role};
+use crate::ops;
+use crate::store::Store;
+
+const INSTRUCTIONS: &str = "botforge keeps bots on a home server, each user in their own space. A \
+bot is a name, instructions and tools; each tool is a Lua script that runs in a sandbox. Start \
+with list_bots. To give a bot a tool, write it with define_tool, then try it with test_tool \
+before relying on it.";
+
+struct ToolDef {
+    name: &'static str,
+    description: &'static str,
+    role: Role,
+    schema: fn() -> Arc<JsonObject>,
+    read_only: bool,
+    destructive: bool,
+}
+
+const fn def(
+    name: &'static str,
+    description: &'static str,
+    role: Role,
+    schema: fn() -> Arc<JsonObject>,
+    read_only: bool,
+    destructive: bool,
+) -> ToolDef {
+    ToolDef { name, description, role, schema, read_only, destructive }
+}
+
+const TOOLS: &[ToolDef] = &[
+    def("list_bots", "Your bots, with their instructions and tool names.",
+        Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
+    def("create_bot", "Create a bot. Its instructions are what it is for and how it behaves.",
+        Role::Admin, schema_for_type::<ops::CreateBot>, false, false),
+    def("set_instructions", "Replace a bot's instructions.",
+        Role::Admin, schema_for_type::<ops::SetInstructions>, false, false),
+    def("delete_bot", "Delete a bot and all its tools. Cannot be undone.",
+        Role::Admin, schema_for_type::<ops::BotRef>, false, true),
+    def("define_tool", "Give a bot a tool, or replace the tool of the same name. The source is checked before it is stored.",
+        Role::Admin, schema_for_type::<ops::DefineTool>, false, false),
+    def("list_tools", "A bot's tools: name, description and argument schema.",
+        Role::Reader, schema_for_type::<ops::BotRef>, true, false),
+    def("get_tool", "One tool, including its Lua source.",
+        Role::Reader, schema_for_type::<ops::ToolRef>, true, false),
+    def("delete_tool", "Remove a tool from a bot. Cannot be undone.",
+        Role::Admin, schema_for_type::<ops::ToolRef>, false, true),
+    def("test_tool", "Run one of a bot's tools in the sandbox with the given arguments, and return its result, printed lines and time taken.",
+        Role::Admin, schema_for_type::<ops::TestTool>, false, false),
+    def("set_key", "Store an API key (e.g. for a model provider) in your space, or replace the one of the same name. It is kept encrypted and can never be read back over MCP; your bots' model calls use it. Lua tools never see it.",
+        Role::Admin, schema_for_type::<ops::SetKey>, false, false),
+    def("list_keys", "Your stored API keys: name, last 4 characters and when it was set. Never the keys themselves.",
+        Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
+    def("delete_key", "Delete one of your stored API keys. Cannot be undone.",
+        Role::Admin, schema_for_type::<ops::KeyRef>, false, true),
+    def("activity", "What happened in your space, newest first: bots and tools created, changed, deleted and run, and whether it worked.",
+        Role::Reader, schema_for_type::<ops::Activity>, true, false),
+];
+
+#[derive(Clone)]
+pub struct Engine {
+    store: Arc<Mutex<Store>>,
+}
+
+impl Engine {
+    pub fn new(store: Arc<Mutex<Store>>) -> Self {
+        Self { store }
+    }
+}
+
+/// The caller the sign-in layer attached to the HTTP request.
+fn caller(ctx: &RequestContext<RoleServer>) -> Result<Caller, McpError> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<Caller>())
+        .cloned()
+        .ok_or_else(|| McpError::internal_error("no signed-in caller on the request", None))
+}
+
+fn tool(def: &ToolDef) -> Tool {
+    let mut tool = Tool::new(def.name, def.description, (def.schema)());
+    tool.annotations = Some(
+        ToolAnnotations::new()
+            .read_only(def.read_only)
+            .destructive(def.destructive)
+            .open_world(false),
+    );
+    tool
+}
+
+impl ServerHandler for Engine {
+    fn get_info(&self) -> InitializeResult {
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("botforge", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        let caller = caller(&ctx)?;
+        let tools = TOOLS.iter().filter(|t| caller.role >= t.role).map(tool).collect();
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let caller = caller(&ctx)?;
+        let name = request.name.to_string();
+        let Some(def) = TOOLS.iter().find(|t| t.name == name) else {
+            return Err(McpError::invalid_params(format!("unknown tool {name}"), None));
+        };
+        if caller.role < def.role {
+            return Ok(error("forbidden: your role may not do this".into()));
+        }
+        let args = request.arguments.unwrap_or_default();
+        let store = self.store.clone();
+        let outcome = tokio::task::spawn_blocking(move || ops::call(&name, &args, &caller, &store))
+            .await
+            .map_err(|e| McpError::internal_error(format!("tool call failed: {e}"), None))?;
+        Ok(match outcome {
+            Ok(v) => CallToolResponse::Complete(CallToolResult::structured(v)),
+            Err(e) => error(e),
+        })
+    }
+}
+
+fn error(message: String) -> CallToolResponse {
+    CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(message)]))
+}

@@ -160,14 +160,20 @@ pub(crate) mod tests {
         status: u16,
         head: String,
         body: Value,
+        raw: String,
     }
 
     impl Server {
         fn start() -> Self {
+            Self::start_with(Some(crate::keys::Vault::from_hex(&"11".repeat(32)).unwrap()))
+        }
+
+        fn start_with(vault: Option<crate::keys::Vault>) -> Self {
             let signer = Signer::new();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let ctx = Arc::new(Ctx { store: Mutex::new(Store::open(":memory:").unwrap()), auth: signer.auth() });
+            let store = Store::open(":memory:").unwrap().with_vault(vault);
+            let ctx = Arc::new(Ctx { store: Mutex::new(store), auth: signer.auth() });
             thread::spawn(move || serve(listener, ctx));
             Self { addr, signer }
         }
@@ -185,7 +191,7 @@ pub(crate) mod tests {
             s.read_to_string(&mut raw).unwrap();
             let (head, body) = raw.split_once("\r\n\r\n").unwrap();
             let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-            Reply { status, head: head.to_string(), body: serde_json::from_str(body).unwrap_or(Value::Null) }
+            Reply { status, head: head.to_string(), body: serde_json::from_str(body).unwrap_or(Value::Null), raw: raw.clone() }
         }
 
         fn rpc(&self, token: &str, method: &str, params: Value) -> Reply {
@@ -287,8 +293,8 @@ pub(crate) mod tests {
         };
         let mut seen = names(&reader);
         seen.sort();
-        assert_eq!(seen, vec!["activity", "get_tool", "list_bots", "list_tools"]);
-        assert_eq!(names(&admin).len(), 10);
+        assert_eq!(seen, vec!["activity", "get_tool", "list_bots", "list_keys", "list_tools"]);
+        assert_eq!(names(&admin).len(), 13);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),
@@ -499,5 +505,135 @@ pub(crate) mod tests {
         run_add(&srv, &carol).unwrap_err();
         assert_eq!(seen(&alice, json!({})).len(), 3);
         assert_eq!(seen(&carol, json!({})).len(), 1);
+    }
+
+    const SECRET: &str = "sk-test-SECRETVALUE-0123456789-wxyz";
+
+    #[test]
+    fn a_key_never_comes_back_over_mcp() {
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        let reader = srv.signer.token_as("admin@example.org", "reader");
+        let mut replies = Vec::new();
+        let mut rpc = |token: &str, method: &str, params: Value| {
+            let r = srv.rpc(token, method, params);
+            replies.push(r.raw.clone());
+            r
+        };
+        let set = rpc(&admin, "tools/call", json!({ "name": "set_key", "arguments": { "name": "anthropic", "value": SECRET } }));
+        assert_eq!(set.body["result"]["isError"], json!(false), "{}", set.raw);
+        assert_eq!(set.body["result"]["structuredContent"]["last4"], json!("wxyz"));
+        // A failing set_key must not echo the value either.
+        let bad = rpc(&admin, "tools/call", json!({ "name": "set_key", "arguments": { "name": "Bad Name", "value": SECRET } }));
+        assert_eq!(bad.body["result"]["isError"], json!(true));
+        rpc(&reader, "tools/call", json!({ "name": "set_key", "arguments": { "name": "other", "value": SECRET } }));
+        rpc(&admin, "tools/call", json!({ "name": "create_bot", "arguments": { "name": "b" } }));
+        for (token, tool, args) in [
+            (&admin, "list_keys", json!({})),
+            (&reader, "list_keys", json!({})),
+            (&admin, "list_bots", json!({})),
+            (&admin, "activity", json!({ "limit": 200 })),
+            (&reader, "activity", json!({ "limit": 200 })),
+        ] {
+            rpc(token, "tools/call", json!({ "name": tool, "arguments": args }));
+        }
+        rpc(&admin, "tools/list", json!({}));
+        for raw in &replies {
+            assert!(!raw.contains("SECRETVALUE"), "a key leaked: {raw}");
+        }
+        let keys = srv.call(&admin, "list_keys", json!({})).unwrap();
+        let list = keys["keys"].as_array().unwrap();
+        assert_eq!(list.len(), 1, "{keys}");
+        let mut fields: Vec<&str> = list[0].as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort();
+        assert_eq!(fields, vec!["last4", "name", "updated_at"]);
+        assert_eq!(list[0]["last4"], json!("wxyz"));
+    }
+
+    #[test]
+    fn readers_cannot_set_or_delete_keys() {
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        let reader = srv.signer.token_as("admin@example.org", "reader");
+        srv.call(&admin, "set_key", json!({ "name": "anthropic", "value": SECRET })).unwrap();
+        assert!(srv.call(&reader, "set_key", json!({ "name": "anthropic", "value": "x-other" })).unwrap_err().contains("forbidden"));
+        assert!(srv.call(&reader, "delete_key", json!({ "name": "anthropic" })).unwrap_err().contains("forbidden"));
+        assert_eq!(srv.call(&reader, "list_keys", json!({})).unwrap()["keys"][0]["last4"], json!("wxyz"));
+    }
+
+    #[test]
+    fn keys_are_per_user_and_replaceable() {
+        let srv = Server::start();
+        let alice = srv.signer.token_as("alice@example.org", "admin");
+        let bob = srv.signer.token_as("bob@example.org", "admin");
+        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "alice-key-aaaa" })).unwrap();
+        srv.call(&bob, "set_key", json!({ "name": "anthropic", "value": "bob-key-bbbb" })).unwrap();
+        let last4 = |t: &str| srv.call(t, "list_keys", json!({})).unwrap()["keys"].clone();
+        assert_eq!(last4(&alice)[0]["last4"], json!("aaaa"));
+        assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
+
+        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "alice-key-cccc" })).unwrap();
+        assert_eq!(last4(&alice).as_array().unwrap().len(), 1);
+        assert_eq!(last4(&alice)[0]["last4"], json!("cccc"));
+        assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
+
+        let carol = srv.signer.token_as("carol@example.org", "admin");
+        assert!(last4(&carol).as_array().unwrap().is_empty());
+        assert_eq!(srv.call(&carol, "delete_key", json!({ "name": "anthropic" })).unwrap_err(), "no key named anthropic");
+        srv.call(&alice, "delete_key", json!({ "name": "anthropic" })).unwrap();
+        assert!(last4(&alice).as_array().unwrap().is_empty());
+        assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
+    }
+
+    #[test]
+    fn without_a_master_key_keys_are_refused() {
+        let srv = Server::start_with(None);
+        let admin = srv.signer.token("admin");
+        let err = srv.call(&admin, "set_key", json!({ "name": "anthropic", "value": SECRET })).unwrap_err();
+        assert!(err.contains("master key"), "{err}");
+        assert!(!err.contains("SECRETVALUE"));
+        assert!(srv.call(&admin, "list_keys", json!({})).unwrap()["keys"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn set_key_refuses_empty_and_oversized_values() {
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        assert!(srv.call(&admin, "set_key", json!({ "name": "k", "value": "   " })).is_err());
+        assert!(srv.call(&admin, "set_key", json!({ "name": "k", "value": "x".repeat(4097) })).is_err());
+        assert!(srv.call(&admin, "set_key", json!({ "name": "k" })).is_err());
+    }
+
+    #[test]
+    fn a_short_key_is_not_revealed_by_last4() {
+        let srv = Server::start();
+        let admin = srv.signer.token("admin");
+        let set = srv.call(&admin, "set_key", json!({ "name": "pin", "value": "4711" })).unwrap();
+        let list = srv.call(&admin, "list_keys", json!({})).unwrap();
+        assert!(!set.to_string().contains("4711") && !list.to_string().contains("4711"), "{set} {list}");
+    }
+
+    #[test]
+    fn email_case_and_spaces_give_one_space() {
+        let srv = Server::start();
+        let upper = srv.signer.token_as("  Alice@Example.ORG ", "admin");
+        let lower = srv.signer.token_as("alice@example.org", "admin");
+        srv.call(&upper, "create_bot", json!({ "name": "calc" })).unwrap();
+        srv.call(&upper, "set_key", json!({ "name": "anthropic", "value": SECRET })).unwrap();
+        assert_eq!(srv.call(&lower, "list_bots", json!({})).unwrap()["bots"][0]["name"], json!("calc"));
+        assert_eq!(srv.call(&lower, "list_keys", json!({})).unwrap()["keys"][0]["name"], json!("anthropic"));
+        assert_eq!(srv.call(&lower, "create_bot", json!({ "name": "calc" })).unwrap_err(), "bot calc already exists");
+        let act = srv.call(&lower, "activity", json!({})).unwrap();
+        assert!(act["activity"].as_array().unwrap().iter().all(|e| e["caller"] == json!("alice@example.org")), "{act}");
+    }
+
+    #[test]
+    fn a_token_without_an_email_is_refused() {
+        let srv = Server::start();
+        for email in ["", "   "] {
+            let token = srv.signer.token_as(email, "admin");
+            let r = srv.send("POST", "/mcp", Some(&format!("Bearer {token}")), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+            assert_eq!(r.status, 401, "email {email:?} let in");
+        }
     }
 }

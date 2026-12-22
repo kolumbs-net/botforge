@@ -70,3 +70,60 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
         .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault(byte: &str) -> Vault {
+        Vault::from_hex(&byte.repeat(32)).unwrap()
+    }
+
+    #[test]
+    fn seal_and_open_round_trip() {
+        let v = vault("ab");
+        let sealed = v.seal("alice@example.org", "anthropic", "sk-ünïcode-1234").unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("sk-"));
+        assert_eq!(v.open("alice@example.org", "anthropic", &sealed).unwrap(), "sk-ünïcode-1234");
+    }
+
+    #[test]
+    fn sealing_twice_gives_different_bytes() {
+        let v = vault("ab");
+        assert_ne!(v.seal("a", "k", "same").unwrap(), v.seal("a", "k", "same").unwrap());
+    }
+
+    #[test]
+    fn a_key_is_bound_to_its_owner_and_name() {
+        let v = vault("ab");
+        let sealed = v.seal("alice@example.org", "anthropic", "sk-1234").unwrap();
+        assert!(v.open("bob@example.org", "anthropic", &sealed).is_err());
+        assert!(v.open("alice@example.org", "openai", &sealed).is_err());
+        // The separator keeps owner and name from being shifted into each other.
+        let sealed = v.seal("a", "bc", "x").unwrap();
+        assert!(v.open("ab", "c", &sealed).is_err());
+    }
+
+    #[test]
+    fn a_wrong_master_key_or_damaged_blob_fails_to_open() {
+        let sealed = vault("ab").seal("a", "k", "sk-1234").unwrap();
+        let err = vault("cd").open("a", "k", &sealed).unwrap_err();
+        assert!(err.contains("master key"), "{err}");
+        let mut flipped = sealed.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert!(vault("ab").open("a", "k", &flipped).is_err());
+        assert!(vault("ab").open("a", "k", &sealed[..5]).is_err());
+        assert!(vault("ab").open("a", "k", &sealed[..NONCE_LEN]).is_err());
+    }
+
+    #[test]
+    fn master_key_must_be_64_hex_characters() {
+        assert!(Vault::from_hex(&"ab".repeat(32)).is_ok());
+        assert!(Vault::from_hex(&"AB".repeat(32)).is_ok());
+        for bad in ["".to_string(), "ab".repeat(31), "ab".repeat(33), "zz".repeat(32), format!("{}a", "ab".repeat(31))] {
+            assert!(Vault::from_hex(&bad).is_err(), "{bad:?} accepted");
+        }
+        // Multi-byte characters must not panic the decoder.
+        assert!(Vault::from_hex(&format!("é{}", "a".repeat(62))).is_err());
+    }
+}

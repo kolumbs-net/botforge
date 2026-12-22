@@ -385,3 +385,61 @@ fn no_bot(name: &str) -> String {
 fn no_tool(bot: &str, name: &str) -> String {
     format!("bot {bot} has no tool named {name}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vault(byte: &str) -> Option<Vault> {
+        Some(Vault::from_hex(&byte.repeat(32)).unwrap())
+    }
+
+    #[test]
+    fn keys_are_stored_sealed_and_read_back_per_owner() {
+        let s = Store::open(":memory:").unwrap().with_vault(vault("ab"));
+        assert_eq!(s.put_key("alice", "anthropic", "sk-alice-1111").unwrap(), "1111");
+        s.put_key("bob", "anthropic", "sk-bob-2222").unwrap();
+        assert_eq!(s.key("alice", "anthropic").unwrap(), "sk-alice-1111");
+        assert_eq!(s.key("bob", "anthropic").unwrap(), "sk-bob-2222");
+        assert!(s.key("carol", "anthropic").is_err());
+        let raw: Vec<u8> = s
+            .conn
+            .query_row("SELECT sealed FROM keys WHERE owner = 'alice'", [], |r| r.get(0))
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("sk-alice"));
+        s.put_key("alice", "anthropic", "sk-alice-3333").unwrap();
+        assert_eq!(s.key("alice", "anthropic").unwrap(), "sk-alice-3333");
+    }
+
+    #[test]
+    fn a_sealed_key_moved_to_another_owner_does_not_open() {
+        let s = Store::open(":memory:").unwrap().with_vault(vault("ab"));
+        s.put_key("alice", "anthropic", "sk-alice-1111").unwrap();
+        s.put_key("bob", "anthropic", "sk-bob-2222").unwrap();
+        s.conn
+            .execute("UPDATE keys SET sealed = (SELECT sealed FROM keys WHERE owner = 'alice') WHERE owner = 'bob'", [])
+            .unwrap();
+        assert!(s.key("bob", "anthropic").is_err());
+    }
+
+    #[test]
+    fn a_different_master_key_cannot_read_stored_keys() {
+        let dir = std::env::temp_dir().join(format!("botforge-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keys.db");
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        Store::open(path).unwrap().with_vault(vault("ab")).put_key("alice", "k", "sk-1234").unwrap();
+        let err = Store::open(path).unwrap().with_vault(vault("cd")).key("alice", "k").unwrap_err();
+        assert!(err.contains("master key"), "{err}");
+        assert_eq!(Store::open(path).unwrap().with_vault(vault("ab")).key("alice", "k").unwrap(), "sk-1234");
+        assert!(Store::open(path).unwrap().key("alice", "k").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_vault_keys_are_refused() {
+        let s = Store::open(":memory:").unwrap();
+        assert!(s.put_key("alice", "k", "sk-1234").unwrap_err().contains("master key"));
+    }
+}

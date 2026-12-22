@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use crate::access::Caller;
 use crate::agent;
 use crate::lua;
+use crate::provider::Provider;
 use crate::store::{Store, Tool};
 
 const MAX_ACTIVITY: u32 = 200;
@@ -91,8 +92,12 @@ pub struct TestTool {
 #[serde(deny_unknown_fields)]
 pub struct SetModel {
     pub bot: String,
-    /// A Claude API model id, e.g. claude-haiku-5-5 or claude-sonnet-5-6; empty for the default
+    pub provider: Provider,
+    /// The provider's own id for the model, e.g. claude-haiku-5-5 at anthropic
     pub model: String,
+    /// Which of your stored keys to use; default: the one named after the provider
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -212,13 +217,15 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
         "set_model" => {
             let a: SetModel = parse(args)?;
             let bot = checked("bot", a.bot)?;
+            let provider = a.provider.name();
+            let key = checked("key", a.key.unwrap_or_else(|| provider.into()))?;
             logged(store, caller, name, Some(&bot), || {
                 if !valid_model(&a.model) {
-                    return Err(format!("{:?} is not a model id such as {}", a.model, agent::DEFAULT_MODEL));
+                    return Err(format!("{:?} is not a model id", a.model));
                 }
-                lock().set_model(me, &bot, &a.model)?;
-                let model = model_or_default(&a.model);
-                Ok((json!({ "updated": bot, "model": model }), format!("model {model}")))
+                lock().set_model(me, &bot, provider, &a.model, &key)?;
+                let detail = format!("{provider} {} with key {key}", a.model);
+                Ok((json!({ "updated": bot, "provider": provider, "model": a.model, "key": key }), detail))
             })
         }
         "ask_bot" => {
@@ -229,21 +236,24 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                     return Err(format!("message must be 1 to {MAX_MESSAGE} bytes"));
                 }
                 // Everything is read first; the lock is not held while the bot thinks.
-                let (instructions, model, tools, key) = {
+                let (stored, provider, tools, key) = {
                     let store = lock();
-                    let (instructions, model) = store.bot(me, &bot)?;
+                    let stored = store.bot(me, &bot)?;
+                    let provider = Provider::from_name(&stored.provider)
+                        .ok_or_else(|| format!("bot {bot} has no model yet: choose one with set_model"))?;
                     let tools = store.tools(me, &bot)?;
-                    let key = store.key(me, agent::KEY_NAME).map_err(|e| {
-                        format!("{e}; a bot needs your Claude API key: store it with set_key under the name {}", agent::KEY_NAME)
-                    })?;
-                    (instructions, model, tools, key)
+                    let key = store
+                        .key(me, &stored.key)
+                        .map_err(|e| format!("{e}: store your {} API key with set_key as {}", provider.name(), stored.key))?;
+                    (stored, provider, tools, key)
                 };
                 let answer = agent::answer(
-                    model_or_default(&model),
-                    &instructions,
+                    provider,
+                    &stored.model,
+                    &stored.instructions,
                     &tools,
                     &a.message,
-                    |body| agent::call_claude(&key, body),
+                    |body| provider.call(&key, body),
                     |tool, arguments| {
                         let stored = lock().tool(me, &bot, tool)?;
                         run_tool(&stored, arguments, caller).map(|o| o.result)
@@ -295,13 +305,11 @@ fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outc
     lua::run(source, &ctx, arguments).map_err(|e| format!("tool {} failed: {e}", tool.name))
 }
 
-fn model_or_default(model: &str) -> &str {
-    if model.is_empty() { agent::DEFAULT_MODEL } else { model }
-}
-
-/// Empty (the default) or something shaped like a model id.
+/// Shaped like a model id of any provider, e.g. `claude-haiku-5-5` or
+/// `mistralai/some-model:free`.
 fn valid_model(s: &str) -> bool {
-    s.len() <= 100 && s.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '.'))
+    (1..=200).contains(&s.len())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':' | '@'))
 }
 
 /// Run a change and write it to the activity log, whether it worked or not.

@@ -21,7 +21,8 @@ const INSTRUCTIONS: &str = "botforge keeps bots on a home server, each user in t
 bot is a name, instructions and tools; each tool is a Lua script that runs in a sandbox. Start \
 with list_bots. To give a bot a tool, write it with define_tool, then try it with test_tool \
 before relying on it. ask_bot lets the bot itself answer: its model reads the message and \
-uses its tools. That needs the user's Claude API key, stored with set_key as anthropic.";
+uses its tools. That needs a model chosen with set_model and the user's API key \
+for that provider, stored with set_key.";
 
 struct ToolDef {
     name: &'static str,
@@ -62,9 +63,9 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::ToolRef>, false, true),
     def("test_tool", "Run one of a bot's tools in the sandbox with the given arguments, and return its result, printed lines and time taken.",
         Role::Admin, schema_for_type::<ops::TestTool>, false, false),
-    def("set_model", "Choose the Claude model a bot thinks with.",
+    def("set_model", "Choose what a bot thinks with: a provider, one of its models, and which of your stored keys to use.",
         Role::Admin, schema_for_type::<ops::SetModel>, false, false),
-    def("ask_bot", "Ask a bot something. Its own model answers, following its instructions and using its tools; the result also lists the tools it called and the tokens used. Billed to your Claude API key.",
+    def("ask_bot", "Ask a bot something. Its own model answers, following its instructions and using its tools; the result also lists the tools it called and the tokens used. Billed to your API key at the provider.",
         Role::Admin, schema_for_type::<ops::AskBot>, false, false),
     def("set_key", "Store an API key (e.g. for a model provider) in your space, or replace the one of the same name. It is kept encrypted and can never be read back over MCP; your bots' model calls use it. Lua tools never see it.",
         Role::Admin, schema_for_type::<ops::SetKey>, false, false),

@@ -6,6 +6,7 @@ mod keys;
 mod lua;
 mod mcp;
 mod ops;
+mod provider;
 mod store;
 
 use std::sync::{Arc, Mutex};

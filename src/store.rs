@@ -53,16 +53,21 @@ CREATE TABLE IF NOT EXISTS activity (
 /// how many it has had in `user_version`; a new one gets them all. Add new
 /// ones at the end and never edit one that has shipped.
 const MIGRATIONS: &[&str] = &[
-    // 1: the model a bot thinks with; empty means the default.
-    "ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+    // 1: what a bot thinks with: a provider, its model, and which of the
+    // owner's keys to use. Empty until chosen.
+    "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+     ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT '';
+     ALTER TABLE bots ADD COLUMN key_name TEXT NOT NULL DEFAULT ''",
 ];
 
 #[derive(Serialize)]
 pub struct Bot {
     pub name: String,
     pub instructions: String,
-    /// Empty means the default model.
+    /// What it thinks with; all empty until chosen with set_model.
+    pub provider: String,
     pub model: String,
+    pub key: String,
     pub tools: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -109,6 +114,21 @@ fn now() -> String {
 
 fn db_err(e: rusqlite::Error) -> String {
     e.to_string()
+}
+
+const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at";
+
+fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
+    Ok(Bot {
+        name: r.get(0)?,
+        instructions: r.get(1)?,
+        provider: r.get(2)?,
+        model: r.get(3)?,
+        key: r.get(4)?,
+        tools: Vec::new(),
+        created_at: r.get(5)?,
+        updated_at: r.get(6)?,
+    })
 }
 
 fn migrate(conn: &Connection) -> Result<(), String> {
@@ -255,24 +275,25 @@ impl Store {
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
-    pub fn set_model(&self, owner: &str, name: &str, model: &str) -> Result<(), String> {
+    pub fn set_model(&self, owner: &str, name: &str, provider: &str, model: &str, key: &str) -> Result<(), String> {
         let n = self
             .conn
             .execute(
-                "UPDATE bots SET model = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
-                params![owner, name, model, now()],
+                "UPDATE bots SET provider = ?3, model = ?4, key_name = ?5, updated_at = ?6
+                 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, provider, model, key, now()],
             )
             .map_err(db_err)?;
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
-    /// A bot's instructions and model.
-    pub fn bot(&self, owner: &str, name: &str) -> Result<(String, String), String> {
+    /// One bot, without its tool names.
+    pub fn bot(&self, owner: &str, name: &str) -> Result<Bot, String> {
         self.conn
             .query_row(
-                "SELECT instructions, model FROM bots WHERE owner = ?1 AND name = ?2",
+                &format!("SELECT {BOT_COLUMNS} FROM bots WHERE owner = ?1 AND name = ?2"),
                 params![owner, name],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                bot_row,
             )
             .optional()
             .map_err(db_err)?
@@ -290,20 +311,9 @@ impl Store {
     pub fn bots(&self, owner: &str) -> Result<Vec<Bot>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, instructions, model, created_at, updated_at FROM bots WHERE owner = ?1 ORDER BY name")
+            .prepare(&format!("SELECT {BOT_COLUMNS} FROM bots WHERE owner = ?1 ORDER BY name"))
             .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![owner], |r| {
-                Ok(Bot {
-                    name: r.get(0)?,
-                    instructions: r.get(1)?,
-                    tools: Vec::new(),
-                    model: r.get(2)?,
-                    created_at: r.get(3)?,
-                    updated_at: r.get(4)?,
-                })
-            })
-            .map_err(db_err)?;
+        let rows = stmt.query_map(params![owner], bot_row).map_err(db_err)?;
         let mut bots = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
         for bot in &mut bots {
             bot.tools = self.tools(owner, &bot.name)?.into_iter().map(|t| t.name).collect();

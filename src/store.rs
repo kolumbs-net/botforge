@@ -159,6 +159,39 @@ impl Store {
         if n == 0 { Err(format!("no key named {name}")) } else { Ok(()) }
     }
 
+    /// Seal again with the current master key every key that only the
+    /// previous one opens. Returns how many were sealed again and how many
+    /// opened with neither (left as they are).
+    pub fn rotate(&self) -> Result<(usize, usize), String> {
+        let Some(vault) = self.vault.as_ref() else {
+            return Ok((0, 0));
+        };
+        let rows: Vec<(String, String, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare("SELECT owner, name, sealed FROM keys").map_err(db_err)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?;
+            rows.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        let (mut rotated, mut unreadable) = (0, 0);
+        for (owner, name, sealed) in rows {
+            if vault.open_current(&owner, &name, &sealed).is_ok() {
+                continue;
+            }
+            let Ok(plain) = vault.open(&owner, &name, &sealed) else {
+                unreadable += 1;
+                continue;
+            };
+            let resealed = vault.seal(&owner, &name, &plain)?;
+            self.conn
+                .execute(
+                    "UPDATE keys SET sealed = ?3 WHERE owner = ?1 AND name = ?2",
+                    params![owner, name, resealed],
+                )
+                .map_err(db_err)?;
+            rotated += 1;
+        }
+        Ok((rotated, unreadable))
+    }
+
     /// The key itself, for the model calls.
     #[allow(dead_code)]
     pub fn key(&self, owner: &str, name: &str) -> Result<String, String> {

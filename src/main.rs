@@ -29,9 +29,14 @@ fn main() {
     let addr = var("BOTFORGE_ADDR", "127.0.0.1:9700");
 
     let vault = keys::Vault::from_env().unwrap_or_else(|e| fatal(&e));
+    let rotating = vault.as_ref().is_some_and(keys::Vault::has_previous);
     let store = Store::open(&db)
         .unwrap_or_else(|e| fatal(&format!("cannot open {db}: {e}")))
         .with_vault(vault);
+    if rotating {
+        let (rotated, unreadable) = store.rotate().unwrap_or_else(|e| fatal(&format!("key rotation failed: {e}")));
+        eprintln!("botforge: master key rotation: {rotated} keys sealed again, {unreadable} open with neither key");
+    }
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| fatal(&format!("cannot listen on {addr}: {e}")));
     let ctx = Arc::new(Ctx { store: Mutex::new(store), auth: Auth::from_env() });
     serve(listener, ctx);

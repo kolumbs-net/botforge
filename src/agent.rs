@@ -175,3 +175,104 @@ pub fn call_claude(key: &str, body: &Value, timeout: Duration) -> Result<Value, 
         _ => format!("the Claude API answered {status}: {reason}"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn add_tool() -> Tool {
+        Tool {
+            bot: "calculator".into(),
+            name: "add".into(),
+            description: "a + b".into(),
+            params: json!({ "type": "object" }),
+            source: None,
+            updated_by: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn tool_use() -> Value {
+        json!({
+            "stop_reason": "tool_use",
+            "content": [
+                { "type": "thinking", "thinking": "I should add.", "signature": "c2ln" },
+                { "type": "text", "text": "Let me add." },
+                { "type": "tool_use", "id": "toolu_1", "name": "add", "input": { "a": 2, "b": 2 } }
+            ],
+            "usage": { "input_tokens": 100, "output_tokens": 20 }
+        })
+    }
+
+    fn end_turn(text: &str) -> Value {
+        json!({
+            "stop_reason": "end_turn",
+            "content": [{ "type": "text", "text": text }],
+            "usage": { "input_tokens": 130, "output_tokens": 5 }
+        })
+    }
+
+    /// Ask a model that gives `replies` in turn; also returns the requests it got.
+    fn ask(replies: &[Value], run_tool: impl Fn(&str, &Value) -> Result<Value, String>) -> (Answer, Vec<Value>) {
+        let requests = RefCell::new(Vec::new());
+        let send = |body: &Value, _: Duration| {
+            let mut seen = requests.borrow_mut();
+            seen.push(body.clone());
+            Ok(replies[seen.len() - 1].clone())
+        };
+        let answer = answer("test-model", "Does sums.", &[add_tool()], "2 + 2?", send, run_tool).unwrap();
+        (answer, requests.into_inner())
+    }
+
+    #[test]
+    fn the_model_calls_a_tool_and_then_answers() {
+        let (out, requests) = ask(&[tool_use(), end_turn("It is 4.")], |name, args| {
+            assert_eq!((name, args), ("add", &json!({ "a": 2, "b": 2 })));
+            Ok(json!(4))
+        });
+        assert_eq!(out.answer, "It is 4.");
+        assert_eq!(
+            serde_json::to_value(&out.tool_calls).unwrap(),
+            json!([{ "tool": "add", "arguments": { "a": 2, "b": 2 }, "ok": true, "result": 4 }])
+        );
+        assert_eq!((out.usage.model_calls, out.usage.input_tokens, out.usage.output_tokens), (2, 230, 25));
+
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["system"], json!("Does sums."));
+        assert_eq!(requests[0]["tools"][0]["name"], json!("add"));
+        assert_eq!(
+            requests[1]["messages"],
+            json!([
+                { "role": "user", "content": "2 + 2?" },
+                { "role": "assistant", "content": tool_use()["content"] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "4", "is_error": false }
+                ] }
+            ])
+        );
+    }
+
+    #[test]
+    fn a_failed_tool_goes_back_as_an_error_and_the_loop_goes_on() {
+        let (out, requests) = ask(&[tool_use(), end_turn("I could not add.")], |_, _| Err("kaput".into()));
+        assert_eq!(out.answer, "I could not add.");
+        assert!(!out.tool_calls[0].ok);
+        let result = &requests[1]["messages"][2]["content"][0];
+        assert_eq!(result["is_error"], json!(true));
+        assert_eq!(result["content"], json!("kaput"));
+    }
+
+    #[test]
+    fn a_model_that_never_stops_calling_tools_is_stopped() {
+        let sent = RefCell::new(0);
+        let send = |_: &Value, _: Duration| {
+            *sent.borrow_mut() += 1;
+            assert!(*sent.borrow() <= MAX_MODEL_CALLS, "the loop was not stopped");
+            Ok(tool_use())
+        };
+        let err = answer("test-model", "", &[add_tool()], "2 + 2?", send, |_, _| Ok(json!(4))).unwrap_err();
+        assert!(err.contains("still calling tools"), "{err}");
+        assert_eq!(*sent.borrow(), MAX_MODEL_CALLS);
+    }
+}

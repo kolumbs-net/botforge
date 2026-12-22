@@ -301,7 +301,7 @@ pub(crate) mod tests {
             n
         };
         assert_eq!(names(&reader).await, vec!["activity", "get_tool", "list_bots", "list_keys", "list_tools"]);
-        assert_eq!(names(&admin).await.len(), 13);
+        assert_eq!(names(&admin).await.len(), 15);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),
@@ -310,6 +310,8 @@ pub(crate) mod tests {
             ("define_tool", json!({ "bot": "calculator", "name": "x", "description": "d", "source": "function handler() end" })),
             ("set_key", json!({ "name": "anthropic", "value": "sk-reader-0123456789-abcd" })),
             ("delete_key", json!({ "name": "anthropic" })),
+            ("set_model", json!({ "bot": "calculator", "model": "claude-sonnet-5-6" })),
+            ("ask_bot", json!({ "bot": "calculator", "message": "hello" })),
         ] {
             let err = srv.call(&reader, tool, args).await.unwrap_err();
             assert!(err.contains("forbidden"), "reader ran {tool}: {err}");

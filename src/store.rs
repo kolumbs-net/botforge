@@ -534,4 +534,36 @@ mod tests {
         assert!(Store::open(path).unwrap().with_vault(vault("ab")).key("alice", "k").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_database_from_the_first_release_is_migrated_once() {
+        let dir = std::env::temp_dir().join(format!("botforge-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bots.db");
+        let path = path.to_str().unwrap();
+        let _ = std::fs::remove_file(path);
+        // The bots table as first released: no model column, user_version 0.
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE bots (
+                   owner        TEXT NOT NULL,
+                   name         TEXT NOT NULL,
+                   instructions TEXT NOT NULL DEFAULT '',
+                   created_at   TEXT NOT NULL,
+                   updated_at   TEXT NOT NULL,
+                   PRIMARY KEY (owner, name)
+                 );
+                 INSERT INTO bots VALUES ('alice', 'calculator', 'Does sums.', '2026-12-22', '2026-12-22');",
+            )
+            .unwrap();
+        let s = Store::open(path).unwrap();
+        assert_eq!(s.bot("alice", "calculator").unwrap(), ("Does sums.".into(), String::new()));
+        s.set_model("alice", "calculator", "test-model").unwrap();
+        drop(s);
+        let s = Store::open(path).unwrap();
+        assert_eq!(s.bot("alice", "calculator").unwrap(), ("Does sums.".into(), "test-model".into()));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

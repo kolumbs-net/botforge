@@ -49,10 +49,20 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 ";
 
+/// Changes to the schema since the first release, in order. A database records
+/// how many it has had in `user_version`; a new one gets them all. Add new
+/// ones at the end and never edit one that has shipped.
+const MIGRATIONS: &[&str] = &[
+    // 1: the model a bot thinks with; empty means the default.
+    "ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+];
+
 #[derive(Serialize)]
 pub struct Bot {
     pub name: String,
     pub instructions: String,
+    /// Empty means the default model.
+    pub model: String,
     pub tools: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -101,6 +111,15 @@ fn db_err(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
+fn migrate(conn: &Connection) -> Result<(), String> {
+    let done: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db_err)?;
+    for (i, step) in MIGRATIONS.iter().enumerate().skip(done as usize) {
+        conn.execute_batch(&format!("BEGIN; {step}; PRAGMA user_version = {}; COMMIT;", i + 1))
+            .map_err(|e| format!("database migration {} failed: {e}", i + 1))?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(db_err)?;
@@ -110,6 +129,7 @@ impl Store {
         }
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        migrate(&conn)?;
         Ok(Self { conn, vault: None })
     }
 
@@ -193,7 +213,6 @@ impl Store {
     }
 
     /// The key itself, for the model calls.
-    #[allow(dead_code)]
     pub fn key(&self, owner: &str, name: &str) -> Result<String, String> {
         let vault = self.vault.as_ref().ok_or("this server has no master key")?;
         let sealed: Vec<u8> = self
@@ -236,6 +255,30 @@ impl Store {
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
+    pub fn set_model(&self, owner: &str, name: &str, model: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE bots SET model = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, model, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
+    /// A bot's instructions and model.
+    pub fn bot(&self, owner: &str, name: &str) -> Result<(String, String), String> {
+        self.conn
+            .query_row(
+                "SELECT instructions, model FROM bots WHERE owner = ?1 AND name = ?2",
+                params![owner, name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| no_bot(name))
+    }
+
     pub fn delete_bot(&self, owner: &str, name: &str) -> Result<(), String> {
         let n = self
             .conn
@@ -247,7 +290,7 @@ impl Store {
     pub fn bots(&self, owner: &str) -> Result<Vec<Bot>, String> {
         let mut stmt = self
             .conn
-            .prepare("SELECT name, instructions, created_at, updated_at FROM bots WHERE owner = ?1 ORDER BY name")
+            .prepare("SELECT name, instructions, model, created_at, updated_at FROM bots WHERE owner = ?1 ORDER BY name")
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![owner], |r| {
@@ -255,8 +298,9 @@ impl Store {
                     name: r.get(0)?,
                     instructions: r.get(1)?,
                     tools: Vec::new(),
-                    created_at: r.get(2)?,
-                    updated_at: r.get(3)?,
+                    model: r.get(2)?,
+                    created_at: r.get(3)?,
+                    updated_at: r.get(4)?,
                 })
             })
             .map_err(db_err)?;

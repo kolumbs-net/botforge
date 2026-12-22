@@ -20,7 +20,8 @@ use crate::store::Store;
 const INSTRUCTIONS: &str = "botforge keeps bots on a home server, each user in their own space. A \
 bot is a name, instructions and tools; each tool is a Lua script that runs in a sandbox. Start \
 with list_bots. To give a bot a tool, write it with define_tool, then try it with test_tool \
-before relying on it.";
+before relying on it. ask_bot lets the bot itself answer: its model reads the message and \
+uses its tools. That needs the user's Claude API key, stored with set_key as anthropic.";
 
 struct ToolDef {
     name: &'static str,
@@ -61,6 +62,10 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::ToolRef>, false, true),
     def("test_tool", "Run one of a bot's tools in the sandbox with the given arguments, and return its result, printed lines and time taken.",
         Role::Admin, schema_for_type::<ops::TestTool>, false, false),
+    def("set_model", "Choose the Claude model a bot thinks with.",
+        Role::Admin, schema_for_type::<ops::SetModel>, false, false),
+    def("ask_bot", "Ask a bot something. Its own model answers, following its instructions and using its tools; the result also lists the tools it called and the tokens used. Billed to your Claude API key.",
+        Role::Admin, schema_for_type::<ops::AskBot>, false, false),
     def("set_key", "Store an API key (e.g. for a model provider) in your space, or replace the one of the same name. It is kept encrypted and can never be read back over MCP; your bots' model calls use it. Lua tools never see it.",
         Role::Admin, schema_for_type::<ops::SetKey>, false, false),
     def("list_keys", "Your stored API keys: name, last 4 characters and when it was set. Never the keys themselves.",
@@ -97,7 +102,8 @@ fn tool(def: &ToolDef) -> Tool {
         ToolAnnotations::new()
             .read_only(def.read_only)
             .destructive(def.destructive)
-            .open_world(false),
+            // Only a thinking bot reaches outside this server (the model).
+            .open_world(def.name == "ask_bot"),
     );
     tool
 }

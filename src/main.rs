@@ -1,6 +1,7 @@
 //! botforge engine: an MCP server that keeps each user's bots and their Lua tools.
 
 mod access;
+mod agent;
 mod keys;
 mod lua;
 mod mcp;

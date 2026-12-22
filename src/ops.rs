@@ -11,12 +11,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
 use crate::access::Caller;
+use crate::agent;
 use crate::lua;
-use crate::store::Store;
+use crate::store::{Store, Tool};
 
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_KEY: usize = 4096;
+const MAX_MESSAGE: usize = 100_000;
 /// Real API keys are long; a short value is a mistake, and its last 4
 /// characters would give most of it away.
 const MIN_KEY_CHARS: usize = 20;
@@ -83,6 +85,22 @@ pub struct TestTool {
     /// The tool's arguments, matching its params schema
     #[serde(default)]
     pub arguments: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetModel {
+    pub bot: String,
+    /// A Claude API model id, e.g. claude-haiku-5-5 or claude-sonnet-5-6; empty for the default
+    pub model: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AskBot {
+    pub bot: String,
+    /// What to ask or tell the bot. Each message stands alone: the bot does not remember earlier ones.
+    pub message: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -185,13 +203,55 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             let arguments = Value::Object(a.arguments.unwrap_or_default());
             logged(store, caller, name, Some(&bot), || {
                 let stored = lock().tool(me, &bot, &tool)?;
-                check_arguments(&stored.params, &arguments)?;
-                let ctx = json!({ "bot": bot, "tool": tool, "caller": caller.email });
                 // The lock is not held while the tool runs.
-                let source = stored.source.unwrap_or_default();
-                let outcome = lua::run(&source, &ctx, &arguments).map_err(|e| format!("tool {tool} failed: {e}"))?;
+                let outcome = run_tool(&stored, &arguments, caller)?;
                 let detail = format!("tool {tool}({arguments}) → {}", outcome.result);
                 Ok((serde_json::to_value(outcome).map_err(|e| e.to_string())?, detail))
+            })
+        }
+        "set_model" => {
+            let a: SetModel = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            logged(store, caller, name, Some(&bot), || {
+                if !valid_model(&a.model) {
+                    return Err(format!("{:?} is not a model id such as {}", a.model, agent::DEFAULT_MODEL));
+                }
+                lock().set_model(me, &bot, &a.model)?;
+                let model = model_or_default(&a.model);
+                Ok((json!({ "updated": bot, "model": model }), format!("model {model}")))
+            })
+        }
+        "ask_bot" => {
+            let a: AskBot = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            logged(store, caller, name, Some(&bot), || {
+                if a.message.trim().is_empty() || a.message.len() > MAX_MESSAGE {
+                    return Err(format!("message must be 1 to {MAX_MESSAGE} bytes"));
+                }
+                // Everything is read first; the lock is not held while the bot thinks.
+                let (instructions, model, tools, key) = {
+                    let store = lock();
+                    let (instructions, model) = store.bot(me, &bot)?;
+                    let tools = store.tools(me, &bot)?;
+                    let key = store.key(me, agent::KEY_NAME).map_err(|e| {
+                        format!("{e}; a bot needs your Claude API key: store it with set_key under the name {}", agent::KEY_NAME)
+                    })?;
+                    (instructions, model, tools, key)
+                };
+                let answer = agent::answer(
+                    model_or_default(&model),
+                    &instructions,
+                    &tools,
+                    &a.message,
+                    |body, timeout| agent::call_claude(&key, body, timeout),
+                    |tool, arguments| {
+                        let stored = lock().tool(me, &bot, tool)?;
+                        run_tool(&stored, arguments, caller).map(|o| o.result)
+                    },
+                )?;
+                let used: Vec<&str> = answer.tool_calls.iter().map(|c| c.tool.as_str()).collect();
+                let detail = format!("{:?} → {:?} (tools: {})", a.message, answer.answer, used.join(", "));
+                Ok((serde_json::to_value(answer).map_err(|e| e.to_string())?, detail))
             })
         }
         "set_key" => {
@@ -225,6 +285,23 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
         }
         _ => Err(format!("unknown tool {name}")),
     }
+}
+
+/// Run a stored tool in the sandbox, after checking the arguments.
+fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
+    check_arguments(&tool.params, arguments)?;
+    let ctx = json!({ "bot": tool.bot, "tool": tool.name, "caller": caller.email });
+    let source = tool.source.as_deref().unwrap_or_default();
+    lua::run(source, &ctx, arguments).map_err(|e| format!("tool {} failed: {e}", tool.name))
+}
+
+fn model_or_default(model: &str) -> &str {
+    if model.is_empty() { agent::DEFAULT_MODEL } else { model }
+}
+
+/// Empty (the default) or something shaped like a model id.
+fn valid_model(s: &str) -> bool {
+    s.len() <= 100 && s.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '-' | '.'))
 }
 
 /// Run a change and write it to the activity log, whether it worked or not.

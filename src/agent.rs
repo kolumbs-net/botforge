@@ -5,7 +5,7 @@
 //! the sandbox do.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -18,12 +18,10 @@ pub const KEY_NAME: &str = "anthropic";
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2023-06-01";
+/// The API requires a maximum length for each reply.
 const MAX_TOKENS: u32 = 8192;
-/// Bounds on one question, so a confused bot cannot run up a bill.
-const MAX_MODEL_CALLS: usize = 10;
-const TIME_LIMIT: Duration = Duration::from_secs(120);
-/// A longer tool result is cut before the model reads it (and is billed for it).
-const MAX_TOOL_RESULT: usize = 50_000;
+/// How long one API call may take before the connection counts as dead.
+const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Serialize)]
 pub struct Answer {
@@ -50,16 +48,16 @@ pub struct Usage {
 }
 
 /// Answer `message` as the bot. `send` makes one model call, given the request
-/// body and the time left; `run_tool` runs one of the bot's tools.
+/// body; `run_tool` runs one of the bot's tools. The loop has no limit of its
+/// own on calls, time or cost: the owner sets a spending limit on the API key.
 pub fn answer(
     model: &str,
     instructions: &str,
     tools: &[Tool],
     message: &str,
-    send: impl Fn(&Value, Duration) -> Result<Value, String>,
+    send: impl Fn(&Value) -> Result<Value, String>,
     run_tool: impl Fn(&str, &Value) -> Result<Value, String>,
 ) -> Result<Answer, String> {
-    let deadline = Instant::now() + TIME_LIMIT;
     let mut messages = vec![json!({ "role": "user", "content": message })];
     let mut calls = Vec::new();
     let mut usage = Usage::default();
@@ -75,13 +73,9 @@ pub fn answer(
             .collect();
     }
 
-    while usage.model_calls < MAX_MODEL_CALLS {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(format!("no answer within {} seconds", TIME_LIMIT.as_secs()));
-        }
+    loop {
         request["messages"] = json!(messages);
-        let reply = send(&request, left)?;
+        let reply = send(&request)?;
         usage.model_calls += 1;
         usage.input_tokens += reply["usage"]["input_tokens"].as_u64().unwrap_or(0);
         usage.output_tokens += reply["usage"]["output_tokens"].as_u64().unwrap_or(0);
@@ -98,7 +92,7 @@ pub fn answer(
                     results.push(json!({
                         "type": "tool_result",
                         "tool_use_id": block["id"],
-                        "content": clip(as_text(&result)),
+                        "content": as_text(&result),
                         "is_error": !ok,
                     }));
                     calls.push(ToolCall { tool: name.into(), arguments: block["input"].clone(), ok, result });
@@ -119,7 +113,6 @@ pub fn answer(
             other => return Err(format!("the model stopped unexpectedly ({other})")),
         }
     }
-    Err(format!("the bot was still calling tools after {MAX_MODEL_CALLS} model calls; stopped"))
 }
 
 fn as_text(v: &Value) -> String {
@@ -129,24 +122,15 @@ fn as_text(v: &Value) -> String {
     }
 }
 
-fn clip(mut s: String) -> String {
-    if s.len() > MAX_TOOL_RESULT {
-        let cut = (0..=MAX_TOOL_RESULT).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
-        s.truncate(cut);
-        s.push_str("\n[result cut here: it was too long]");
-    }
-    s
-}
-
 /// One call to the Claude Messages API.
 // ring, not aws-lc, as in the auth crate: it builds on the 32-bit ARM host.
 #[allow(deprecated)]
-pub fn call_claude(key: &str, body: &Value, timeout: Duration) -> Result<Value, String> {
+pub fn call_claude(key: &str, body: &Value) -> Result<Value, String> {
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
+        .timeout_global(Some(CALL_TIMEOUT))
         .http_status_as_error(false)
         .tls_config(tls)
         .build()

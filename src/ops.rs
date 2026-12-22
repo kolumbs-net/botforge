@@ -243,7 +243,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                     &instructions,
                     &tools,
                     &a.message,
-                    |body, timeout| agent::call_claude(&key, body, timeout),
+                    |body| agent::call_claude(&key, body),
                     |tool, arguments| {
                         let stored = lock().tool(me, &bot, tool)?;
                         run_tool(&stored, arguments, caller).map(|o| o.result)

@@ -12,6 +12,9 @@ use crate::store::Store;
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_KEY: usize = 4096;
+/// Real API keys are long; a short value is a mistake, and its last 4
+/// characters would give most of it away.
+const MIN_KEY_CHARS: usize = 20;
 
 pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mutex<Store>) -> Result<Value, String> {
     let a = Args(args);
@@ -87,8 +90,8 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             let key = a.name("name")?;
             let value = a.str("value")?;
             logged(store, caller, name, None, || {
-                if value.trim().is_empty() || value.len() > MAX_KEY {
-                    return Err(format!("value must be 1 to {MAX_KEY} bytes"));
+                if value.trim().chars().count() < MIN_KEY_CHARS || value.len() > MAX_KEY {
+                    return Err(format!("a key must be at least {MIN_KEY_CHARS} characters and at most {MAX_KEY} bytes"));
                 }
                 let last4 = lock().put_key(me, &key, &value)?;
                 Ok((json!({ "set": key, "last4": last4 }), format!("key {key}")))

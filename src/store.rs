@@ -126,14 +126,8 @@ impl Store {
             .as_ref()
             .ok_or("API keys cannot be stored: this server has no master key")?;
         let sealed = vault.seal(owner, name, value)?;
-        // The last 4 characters help tell keys apart, but on a short value
-        // they would give away most or all of it.
         let chars: Vec<char> = value.chars().collect();
-        let last4: String = if chars.len() >= MIN_CHARS_FOR_LAST4 {
-            chars[chars.len() - 4..].iter().collect()
-        } else {
-            String::new()
-        };
+        let last4: String = chars[chars.len().saturating_sub(4)..].iter().collect();
         self.conn
             .execute(
                 "INSERT INTO keys (owner, name, sealed, last4, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -371,7 +365,6 @@ impl Store {
 }
 
 pub const MAX_DETAIL: usize = 2000;
-const MIN_CHARS_FOR_LAST4: usize = 16;
 
 fn clip(s: &str, max: usize) -> String {
     if s.len() <= max {

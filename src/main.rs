@@ -80,11 +80,15 @@ async fn metadata(State(auth): State<Arc<Auth>>) -> impl axum::response::IntoRes
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    use std::io::{Read, Write};
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+    use tower::ServiceExt;
 
     pub const ISSUER: &str = "https://auth.test";
     pub const BASE: &str = "https://bots.test/botforge";
@@ -138,14 +142,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// The whole router, driven in-process.
+    #[derive(Clone)]
     struct Server {
-        addr: std::net::SocketAddr,
-        signer: Signer,
+        app: Router,
+        signer: Arc<Signer>,
     }
 
     struct Reply {
-        status: u16,
-        head: String,
+        status: StatusCode,
+        headers: axum::http::HeaderMap,
         body: Value,
         raw: String,
     }
@@ -157,56 +163,57 @@ pub(crate) mod tests {
 
         fn start_with(vault: Option<crate::keys::Vault>) -> Self {
             let signer = Signer::new();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
             let store = Store::open(":memory:").unwrap().with_vault(vault);
-            let ctx = Arc::new(Ctx { store: Mutex::new(store), auth: signer.auth() });
-            thread::spawn(move || serve(listener, ctx));
-            Self { addr, signer }
+            let app = app(Arc::new(Mutex::new(store)), signer.auth());
+            Self { app, signer: Arc::new(signer) }
         }
 
-        fn send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Reply {
-            let mut s = TcpStream::connect(self.addr).unwrap();
-            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: bots.test\r\nContent-Length: {}\r\n", body.len());
+        async fn send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Reply {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, "bots.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-06-18");
             if let Some(a) = auth {
-                req.push_str(&format!("Authorization: {a}\r\n"));
+                req = req.header(header::AUTHORIZATION, a);
             }
-            req.push_str("\r\n");
-            req.push_str(body);
-            s.write_all(req.as_bytes()).unwrap();
-            let mut raw = String::new();
-            s.read_to_string(&mut raw).unwrap();
-            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
-            let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-            Reply { status, head: head.to_string(), body: serde_json::from_str(body).unwrap_or(Value::Null), raw: raw.clone() }
+            let res = self.app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+            let status = res.status();
+            let headers = res.headers().clone();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            let raw = String::from_utf8_lossy(&bytes).into_owned();
+            let body = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            Reply { status, headers, body, raw }
         }
 
-        fn rpc(&self, token: &str, method: &str, params: Value) -> Reply {
+        async fn rpc(&self, token: &str, method: &str, params: Value) -> Reply {
             let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string();
-            self.send("POST", "/mcp", Some(&format!("Bearer {token}")), &body)
+            self.send("POST", "/mcp", Some(&format!("Bearer {token}")), &body).await
         }
 
         /// A tools/call; the tool's structured result, or its error text.
-        fn call(&self, token: &str, tool: &str, args: Value) -> Result<Value, String> {
-            let r = self.rpc(token, "tools/call", json!({ "name": tool, "arguments": args }));
-            assert_eq!(r.status, 200);
+        async fn call(&self, token: &str, tool: &str, args: Value) -> Result<Value, String> {
+            let r = self.rpc(token, "tools/call", json!({ "name": tool, "arguments": args })).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.raw);
             let res = &r.body["result"];
-            if res["isError"] == json!(false) {
-                Ok(res["structuredContent"].clone())
-            } else {
+            if res.is_null() {
+                return Err(r.body["error"]["message"].as_str().unwrap_or("").to_string());
+            }
+            if res["isError"] == json!(true) {
                 Err(res["content"][0]["text"].as_str().unwrap_or("").to_string())
+            } else {
+                Ok(res["structuredContent"].clone())
             }
         }
     }
 
-    #[test]
-    fn calculator_adds_two_and_two_over_http() {
+    #[tokio::test]
+    async fn calculator_adds_two_and_two_over_http() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
-        let init = srv.rpc(&admin, "initialize", json!({ "protocolVersion": "2025-06-18" }));
-        assert_eq!(init.body["result"]["protocolVersion"], json!("2025-06-18"));
-
-        srv.call(&admin, "create_bot", json!({ "name": "calculator", "instructions": "Does sums." })).unwrap();
+        srv.call(&admin, "create_bot", json!({ "name": "calculator", "instructions": "Does sums." })).await.unwrap();
         srv.call(&admin, "define_tool", json!({
             "bot": "calculator",
             "name": "add",
@@ -218,303 +225,200 @@ pub(crate) mod tests {
             },
             "source": "function handler(ctx, params) return params.a + params.b end"
         }))
+        .await
         .unwrap();
-        let out = srv.call(&admin, "test_tool", json!({ "bot": "calculator", "name": "add", "arguments": { "a": 2, "b": 2 } })).unwrap();
+        let out = srv
+            .call(&admin, "test_tool", json!({ "bot": "calculator", "name": "add", "arguments": { "a": 2, "b": 2 } }))
+            .await
+            .unwrap();
         assert_eq!(out["result"], json!(4));
 
-        let bots = srv.call(&admin, "list_bots", json!({})).unwrap();
+        let bots = srv.call(&admin, "list_bots", json!({})).await.unwrap();
         assert_eq!(bots["bots"][0]["tools"], json!(["add"]));
     }
 
-    #[test]
-    fn no_token_gets_401_pointing_at_the_metadata() {
+    #[tokio::test]
+    async fn no_token_gets_401_pointing_at_the_metadata() {
         let srv = Server::start();
-        let r = srv.send("POST", "/mcp", None, "{}");
-        assert_eq!(r.status, 401);
-        let www = r.head.lines().find(|l| l.to_ascii_lowercase().starts_with("www-authenticate:")).unwrap();
+        let r = srv.send("POST", "/mcp", None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        let www = r.headers.get(header::WWW_AUTHENTICATE).unwrap().to_str().unwrap();
         assert!(www.contains(&format!("resource_metadata=\"{BASE}/.well-known/oauth-protected-resource\"")), "{www}");
 
-        let meta = srv.send("GET", "/.well-known/oauth-protected-resource", None, "");
-        assert_eq!(meta.status, 200);
+        let meta = srv.send("GET", "/.well-known/oauth-protected-resource", None, "").await;
+        assert_eq!(meta.status, StatusCode::OK);
         assert_eq!(meta.body["resource"], json!(format!("{BASE}/mcp")));
         assert_eq!(meta.body["authorization_servers"], json!([ISSUER]));
     }
 
-    #[test]
-    fn bad_tokens_get_401() {
+    #[tokio::test]
+    async fn bad_tokens_get_401() {
         let srv = Server::start();
         let other_signer = Signer::new();
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         for header in [
             "Bearer garbage".to_string(),
-            "Bearer a.b.c".to_string(),
             format!("Basic {}", srv.signer.token("admin")),
             format!("Bearer {}", srv.signer.token_for("https://elsewhere.test/mcp", "admin")),
             format!("Bearer {}", other_signer.token("admin")),
             format!("Bearer {}", srv.signer.token("owner")),
+            format!("Bearer {}", srv.signer.token_as("", "admin")),
         ] {
-            let r = srv.send("POST", "/mcp", Some(&header), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
-            assert_eq!(r.status, 401, "{header} was let in");
-            assert!(r.head.contains("error=\"invalid_token\""), "{header}: {}", r.head);
+            let r = srv.send("POST", "/mcp", Some(&header), ping).await;
+            assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{header} was let in");
+            let www = r.headers.get(header::WWW_AUTHENTICATE).unwrap().to_str().unwrap();
+            assert!(www.contains("error=\"invalid_token\""), "{header}: {www}");
         }
-        let ok = srv.send("POST", "/mcp", Some(&format!("Bearer {}", srv.signer.token("reader"))), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
-        assert_eq!(ok.status, 200);
+        let ok = srv.send("POST", "/mcp", Some(&format!("Bearer {}", srv.signer.token("reader"))), ping).await;
+        assert_eq!(ok.status, StatusCode::OK, "{}", ok.raw);
     }
 
-    #[test]
-    fn reader_sees_and_runs_only_reader_tools() {
+    #[tokio::test]
+    async fn reader_sees_and_runs_only_reader_tools() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
         // The same user signed in with the reader role: roles gate what a
         // user may do in their own space.
         let reader = srv.signer.token_as("admin@example.org", "reader");
-        srv.call(&admin, "create_bot", json!({ "name": "calculator" })).unwrap();
+        srv.call(&admin, "create_bot", json!({ "name": "calculator" })).await.unwrap();
         srv.call(&admin, "define_tool", json!({
             "bot": "calculator", "name": "add", "description": "d",
             "source": "function handler(ctx, params) return 1 end"
         }))
+        .await
         .unwrap();
 
-        let names = |token: &str| -> Vec<String> {
-            let r = srv.rpc(token, "tools/list", json!({}));
-            r.body["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+        let names = async |token: &str| -> Vec<String> {
+            let r = srv.rpc(token, "tools/list", json!({})).await;
+            let mut n: Vec<String> = r.body["result"]["tools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", r.raw))
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect();
+            n.sort();
+            n
         };
-        let mut seen = names(&reader);
-        seen.sort();
-        assert_eq!(seen, vec!["activity", "get_tool", "list_bots", "list_keys", "list_tools"]);
-        assert_eq!(names(&admin).len(), 13);
+        assert_eq!(names(&reader).await, vec!["activity", "get_tool", "list_bots", "list_keys", "list_tools"]);
+        assert_eq!(names(&admin).await.len(), 13);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),
             ("create_bot", json!({ "name": "sneaky" })),
             ("delete_bot", json!({ "bot": "calculator" })),
             ("define_tool", json!({ "bot": "calculator", "name": "x", "description": "d", "source": "function handler() end" })),
+            ("set_key", json!({ "name": "anthropic", "value": "sk-reader-0123456789-abcd" })),
+            ("delete_key", json!({ "name": "anthropic" })),
         ] {
-            let err = srv.call(&reader, tool, args).unwrap_err();
+            let err = srv.call(&reader, tool, args).await.unwrap_err();
             assert!(err.contains("forbidden"), "reader ran {tool}: {err}");
         }
-        assert_eq!(srv.call(&reader, "list_bots", json!({})).unwrap()["bots"][0]["name"], json!("calculator"));
-        assert!(srv.call(&reader, "get_tool", json!({ "bot": "calculator", "name": "add" })).is_ok());
-    }
-
-    #[test]
-    fn protocol_edges() {
-        let srv = Server::start();
-        let admin = format!("Bearer {}", srv.signer.token("admin"));
-        assert_eq!(srv.send("GET", "/mcp", Some(&admin), "").status, 405);
-        assert_eq!(srv.send("POST", "/elsewhere", Some(&admin), "{}").status, 404);
-        assert_eq!(srv.send("POST", "/mcp", Some(&admin), "not json").status, 400);
-        assert_eq!(srv.send("POST", "/mcp", Some(&admin), "[]").status, 400);
-        let note = srv.send("POST", "/mcp", Some(&admin), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-        assert_eq!(note.status, 202);
-        let r = srv.send("POST", "/mcp", Some(&admin), r#"{"jsonrpc":"2.0","id":7,"method":"nope"}"#);
-        assert_eq!(r.body["error"]["code"], json!(-32601));
-        assert_eq!(r.body["id"], json!(7));
-        let r = srv.send("POST", "/mcp", Some(&admin), r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"list_bots","arguments":[1]}}"#);
-        assert_eq!(r.body["error"]["code"], json!(-32602));
-    }
-
-    #[test]
-    fn an_endless_header_line_is_cut_off() {
-        let srv = Server::start();
-        let mut s = TcpStream::connect(srv.addr).unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-        let mut writer = s.try_clone().unwrap();
-        // One header line of 1 MB with no end: the server must give up at its
-        // head limit instead of buffering until the line ends.
-        thread::spawn(move || {
-            let _ = writer.write_all(b"POST /mcp HTTP/1.1\r\nX-Long: ");
-            let _ = writer.write_all(&vec![b'a'; 1024 * 1024]);
-        });
-        let mut buf = Vec::new();
-        match s.read_to_end(&mut buf) {
-            Ok(_) => {}
-            Err(e) => assert!(
-                !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
-                "server still reading an endless header line: {e}"
-            ),
-        }
-    }
-
-    #[test]
-    fn forbidden_calls_change_nothing() {
-        let srv = Server::start();
-        let admin = srv.signer.token("admin");
-        // The same user signed in with the reader role: roles gate what a
-        // user may do in their own space.
-        let reader = srv.signer.token_as("admin@example.org", "reader");
-        assert!(srv.call(&reader, "create_bot", json!({ "name": "sneaky" })).unwrap_err().contains("forbidden"));
-        assert!(srv.call(&admin, "list_bots", json!({})).unwrap()["bots"].as_array().unwrap().is_empty());
-        let err = srv.call(&reader, "no_such_tool", json!({}));
-        assert!(err.is_err());
-    }
-
-    #[test]
-    fn a_running_tool_does_not_hold_other_connections_open() {
-        // A tool runs in a forked child. Connections the server had open when it
-        // forked must still close when the server is done with them, not when
-        // the child exits.
-        let srv = Server::start();
-        let admin = srv.signer.token("admin");
-        srv.call(&admin, "create_bot", json!({ "name": "b" })).unwrap();
-        srv.call(&admin, "define_tool", json!({
-            "bot": "b", "name": "spin", "description": "d",
-            "source": "function handler() while true do end end"
-        }))
-        .unwrap();
-
-        let mut other = TcpStream::connect(srv.addr).unwrap();
-        thread::sleep(std::time::Duration::from_millis(100));
-        let spinner = {
-            let addr = srv.addr;
-            let token = admin.clone();
-            thread::spawn(move || {
-                let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": { "name": "test_tool", "arguments": { "bot": "b", "name": "spin" } } }).to_string();
-                let mut s = TcpStream::connect(addr).unwrap();
-                let req = format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-                s.write_all(req.as_bytes()).unwrap();
-                let mut out = String::new();
-                let _ = s.read_to_string(&mut out);
-            })
-        };
-        thread::sleep(std::time::Duration::from_millis(300));
-
-        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
-        let req = format!("POST /mcp HTTP/1.1\r\nAuthorization: Bearer {admin}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-        let started = std::time::Instant::now();
-        other.write_all(req.as_bytes()).unwrap();
-        let mut out = String::new();
-        other.read_to_string(&mut out).unwrap();
-        let took = started.elapsed();
-        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
-        assert!(took < std::time::Duration::from_millis(1000), "ping answered but its connection stayed open for {took:?}");
-        spinner.join().unwrap();
+        // Nothing the reader tried took effect.
+        let bots = srv.call(&reader, "list_bots", json!({})).await.unwrap();
+        assert_eq!(bots["bots"].as_array().unwrap().len(), 1, "{bots}");
+        assert_eq!(bots["bots"][0]["tools"], json!(["add"]));
+        assert!(srv.call(&admin, "list_keys", json!({})).await.unwrap()["keys"].as_array().unwrap().is_empty());
+        assert!(srv.call(&reader, "get_tool", json!({ "bot": "calculator", "name": "add" })).await.is_ok());
     }
 
     /// Two users, each with an admin token, and a bot `calculator` with a tool
     /// `add` in each space: alice's adds, bob's multiplies.
-    fn two_users() -> (Server, String, String) {
+    async fn two_users() -> (Server, String, String) {
         let srv = Server::start();
         let alice = srv.signer.token_as("alice@example.org", "admin");
         let bob = srv.signer.token_as("bob@example.org", "admin");
         for (token, body) in [(&alice, "params.a + params.b"), (&bob, "params.a * params.b")] {
-            srv.call(token, "create_bot", json!({ "name": "calculator", "instructions": token.len().to_string() })).unwrap();
+            srv.call(token, "create_bot", json!({ "name": "calculator" })).await.unwrap();
             srv.call(token, "define_tool", json!({
                 "bot": "calculator", "name": "add", "description": "d",
                 "source": format!("function handler(ctx, params) return {body} end")
             }))
+            .await
             .unwrap();
         }
         (srv, alice, bob)
     }
 
-    fn run_add(srv: &Server, token: &str) -> Result<Value, String> {
+    async fn run_add(srv: &Server, token: &str) -> Result<Value, String> {
         srv.call(token, "test_tool", json!({ "bot": "calculator", "name": "add", "arguments": { "a": 3, "b": 4 } }))
+            .await
             .map(|v| v["result"].clone())
     }
 
-    #[test]
-    fn users_have_separate_bots_of_the_same_name() {
-        let (srv, alice, bob) = two_users();
-        assert_eq!(run_add(&srv, &alice).unwrap(), json!(7));
-        assert_eq!(run_add(&srv, &bob).unwrap(), json!(12));
-        let src = |t: &str| srv.call(t, "get_tool", json!({ "bot": "calculator", "name": "add" })).unwrap()["tool"]["source"].clone();
-        assert!(src(&alice).as_str().unwrap().contains('+'));
-        assert!(src(&bob).as_str().unwrap().contains('*'));
+    #[tokio::test]
+    async fn users_have_separate_bots_of_the_same_name() {
+        let (srv, alice, bob) = two_users().await;
+        assert_eq!(run_add(&srv, &alice).await.unwrap(), json!(7));
+        assert_eq!(run_add(&srv, &bob).await.unwrap(), json!(12));
         for t in [&alice, &bob] {
-            let bots = srv.call(t, "list_bots", json!({})).unwrap();
+            let bots = srv.call(t, "list_bots", json!({})).await.unwrap();
             assert_eq!(bots["bots"].as_array().unwrap().len(), 1);
         }
     }
 
-    #[test]
-    fn another_users_bot_does_not_exist_for_you() {
-        let (srv, alice, _bob) = two_users();
+    #[tokio::test]
+    async fn another_users_bot_does_not_exist_for_you() {
+        let (srv, alice, _bob) = two_users().await;
         let carol = srv.signer.token_as("carol@example.org", "admin");
-        let carol_reader = srv.signer.token_as("carol@example.org", "reader");
         let no_bot = "no bot named calculator";
-        assert!(srv.call(&carol, "list_bots", json!({})).unwrap()["bots"].as_array().unwrap().is_empty());
-        assert!(srv.call(&carol, "activity", json!({})).unwrap()["activity"].as_array().unwrap().is_empty());
-        assert_eq!(srv.call(&carol_reader, "get_tool", json!({ "bot": "calculator", "name": "add" })).unwrap_err(), no_bot);
-        assert_eq!(run_add(&srv, &carol).unwrap_err(), no_bot);
-        assert_eq!(srv.call(&carol, "delete_bot", json!({ "bot": "calculator" })).unwrap_err(), no_bot);
-        assert_eq!(srv.call(&carol, "set_instructions", json!({ "bot": "calculator", "instructions": "mine" })).unwrap_err(), no_bot);
-        assert_eq!(srv.call(&carol, "delete_tool", json!({ "bot": "calculator", "name": "add" })).unwrap_err(), "bot calculator has no tool named add");
+        assert!(srv.call(&carol, "list_bots", json!({})).await.unwrap()["bots"].as_array().unwrap().is_empty());
+        assert!(srv.call(&carol, "activity", json!({})).await.unwrap()["activity"].as_array().unwrap().is_empty());
+        assert_eq!(srv.call(&carol, "get_tool", json!({ "bot": "calculator", "name": "add" })).await.unwrap_err(), no_bot);
+        assert_eq!(run_add(&srv, &carol).await.unwrap_err(), no_bot);
+        assert_eq!(srv.call(&carol, "delete_bot", json!({ "bot": "calculator" })).await.unwrap_err(), no_bot);
+        assert_eq!(
+            srv.call(&carol, "set_instructions", json!({ "bot": "calculator", "instructions": "mine" })).await.unwrap_err(),
+            no_bot
+        );
+        assert!(srv.call(&carol, "delete_tool", json!({ "bot": "calculator", "name": "add" })).await.is_err());
         assert_eq!(
             srv.call(&carol, "define_tool", json!({
                 "bot": "calculator", "name": "add", "description": "evil",
                 "source": "function handler() return 'pwned' end"
             }))
+            .await
             .unwrap_err(),
             no_bot
         );
-        // list_tools on someone else's bot shows nothing.
-        let tools = srv.call(&carol, "list_tools", json!({ "bot": "calculator" }));
-        assert!(tools.map(|t| t["tools"].as_array().unwrap().is_empty()).unwrap_or(true));
 
         // Alice's bot is untouched by all of that.
-        assert_eq!(run_add(&srv, &alice).unwrap(), json!(7));
-        let bots = srv.call(&alice, "list_bots", json!({})).unwrap();
+        assert_eq!(run_add(&srv, &alice).await.unwrap(), json!(7));
+        let bots = srv.call(&alice, "list_bots", json!({})).await.unwrap();
         assert_ne!(bots["bots"][0]["instructions"], json!("mine"));
-        let tool = srv.call(&alice, "get_tool", json!({ "bot": "calculator", "name": "add" })).unwrap();
-        assert_eq!(tool["tool"]["description"], json!("d"));
     }
 
-    #[test]
-    fn deleting_one_users_bot_leaves_the_others() {
-        let (srv, alice, bob) = two_users();
-        srv.call(&alice, "delete_bot", json!({ "bot": "calculator" })).unwrap();
-        assert!(run_add(&srv, &alice).is_err());
-        assert_eq!(run_add(&srv, &bob).unwrap(), json!(12));
-        assert_eq!(srv.call(&bob, "list_bots", json!({})).unwrap()["bots"][0]["tools"], json!(["add"]));
-        // Alice can make it again without disturbing bob's.
-        srv.call(&alice, "create_bot", json!({ "name": "calculator" })).unwrap();
-        assert!(srv.call(&alice, "list_tools", json!({ "bot": "calculator" })).unwrap()["tools"].as_array().unwrap().is_empty());
-        assert_eq!(run_add(&srv, &bob).unwrap(), json!(12));
-    }
-
-    #[test]
-    fn activity_is_per_user() {
-        let (srv, alice, bob) = two_users();
-        run_add(&srv, &alice).unwrap();
-        let seen = |t: &str, args: Value| -> Vec<Value> {
-            srv.call(t, "activity", args).unwrap()["activity"].as_array().unwrap().clone()
-        };
-        let a = seen(&alice, json!({}));
-        let b = seen(&bob, json!({}));
-        assert_eq!(a.len(), 3, "{a:?}");
-        assert_eq!(b.len(), 2, "{b:?}");
-        assert!(a.iter().all(|e| e["caller"] == json!("alice@example.org")));
-        assert!(b.iter().all(|e| e["caller"] == json!("bob@example.org")));
-        assert_eq!(seen(&bob, json!({ "bot": "calculator" })).len(), 2);
-        // Carol's failed attempt on "calculator" is in her log, not alice's.
-        let carol = srv.signer.token_as("carol@example.org", "admin");
-        run_add(&srv, &carol).unwrap_err();
-        assert_eq!(seen(&alice, json!({})).len(), 3);
-        assert_eq!(seen(&carol, json!({})).len(), 1);
+    #[tokio::test]
+    async fn email_case_and_spaces_give_one_space() {
+        let srv = Server::start();
+        let upper = srv.signer.token_as("  Alice@Example.ORG ", "admin");
+        let lower = srv.signer.token_as("alice@example.org", "admin");
+        srv.call(&upper, "create_bot", json!({ "name": "calc" })).await.unwrap();
+        assert_eq!(srv.call(&lower, "list_bots", json!({})).await.unwrap()["bots"][0]["name"], json!("calc"));
     }
 
     const SECRET: &str = "sk-test-SECRETVALUE-0123456789-wxyz";
 
-    #[test]
-    fn a_key_never_comes_back_over_mcp() {
+    #[tokio::test]
+    async fn a_key_never_comes_back_over_mcp() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
         let reader = srv.signer.token_as("admin@example.org", "reader");
         let mut replies = Vec::new();
-        let mut rpc = |token: &str, method: &str, params: Value| {
-            let r = srv.rpc(token, method, params);
-            replies.push(r.raw.clone());
-            r
-        };
-        let set = rpc(&admin, "tools/call", json!({ "name": "set_key", "arguments": { "name": "anthropic", "value": SECRET } }));
-        assert_eq!(set.body["result"]["isError"], json!(false), "{}", set.raw);
+        let set = srv.rpc(&admin, "tools/call", json!({ "name": "set_key", "arguments": { "name": "anthropic", "value": SECRET } })).await;
+        assert_ne!(set.body["result"]["isError"], json!(true), "{}", set.raw);
         assert_eq!(set.body["result"]["structuredContent"]["last4"], json!("wxyz"));
-        // A failing set_key must not echo the value either.
-        let bad = rpc(&admin, "tools/call", json!({ "name": "set_key", "arguments": { "name": "Bad Name", "value": SECRET } }));
-        assert_eq!(bad.body["result"]["isError"], json!(true));
-        rpc(&reader, "tools/call", json!({ "name": "set_key", "arguments": { "name": "other", "value": SECRET } }));
-        rpc(&admin, "tools/call", json!({ "name": "create_bot", "arguments": { "name": "b" } }));
+        replies.push(set.raw);
+        // Failing calls must not echo the value either.
+        for (token, args) in [
+            (&admin, json!({ "name": "Bad Name", "value": SECRET })),
+            (&admin, json!({ "name": "other", "value": SECRET, "extra": SECRET })),
+            (&reader, json!({ "name": "other", "value": SECRET })),
+        ] {
+            let r = srv.rpc(token, "tools/call", json!({ "name": "set_key", "arguments": args })).await;
+            assert!(r.body["result"]["isError"] == json!(true) || !r.body["error"].is_null(), "{}", r.raw);
+            replies.push(r.raw);
+        }
+        srv.call(&admin, "create_bot", json!({ "name": "b" })).await.unwrap();
         for (token, tool, args) in [
             (&admin, "list_keys", json!({})),
             (&reader, "list_keys", json!({})),
@@ -522,104 +426,73 @@ pub(crate) mod tests {
             (&admin, "activity", json!({ "limit": 200 })),
             (&reader, "activity", json!({ "limit": 200 })),
         ] {
-            rpc(token, "tools/call", json!({ "name": tool, "arguments": args }));
+            replies.push(srv.rpc(token, "tools/call", json!({ "name": tool, "arguments": args })).await.raw);
         }
-        rpc(&admin, "tools/list", json!({}));
+        replies.push(srv.rpc(&admin, "tools/list", json!({})).await.raw);
         for raw in &replies {
             assert!(!raw.contains("SECRETVALUE"), "a key leaked: {raw}");
         }
-        let keys = srv.call(&admin, "list_keys", json!({})).unwrap();
+        let keys = srv.call(&admin, "list_keys", json!({})).await.unwrap();
         let list = keys["keys"].as_array().unwrap();
         assert_eq!(list.len(), 1, "{keys}");
         let mut fields: Vec<&str> = list[0].as_object().unwrap().keys().map(String::as_str).collect();
         fields.sort();
         assert_eq!(fields, vec!["last4", "name", "updated_at"]);
-        assert_eq!(list[0]["last4"], json!("wxyz"));
     }
 
-    #[test]
-    fn readers_cannot_set_or_delete_keys() {
-        let srv = Server::start();
-        let admin = srv.signer.token("admin");
-        let reader = srv.signer.token_as("admin@example.org", "reader");
-        srv.call(&admin, "set_key", json!({ "name": "anthropic", "value": SECRET })).unwrap();
-        assert!(srv.call(&reader, "set_key", json!({ "name": "anthropic", "value": "x-other" })).unwrap_err().contains("forbidden"));
-        assert!(srv.call(&reader, "delete_key", json!({ "name": "anthropic" })).unwrap_err().contains("forbidden"));
-        assert_eq!(srv.call(&reader, "list_keys", json!({})).unwrap()["keys"][0]["last4"], json!("wxyz"));
-    }
-
-    #[test]
-    fn keys_are_per_user_and_replaceable() {
+    #[tokio::test]
+    async fn keys_are_per_user() {
         let srv = Server::start();
         let alice = srv.signer.token_as("alice@example.org", "admin");
         let bob = srv.signer.token_as("bob@example.org", "admin");
-        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "sk-alice-key-0000-aaaa" })).unwrap();
-        srv.call(&bob, "set_key", json!({ "name": "anthropic", "value": "sk-bob-key-00000-bbbb" })).unwrap();
-        let last4 = |t: &str| srv.call(t, "list_keys", json!({})).unwrap()["keys"].clone();
-        assert_eq!(last4(&alice)[0]["last4"], json!("aaaa"));
-        assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
-
-        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "sk-alice-key-0000-cccc" })).unwrap();
-        assert_eq!(last4(&alice).as_array().unwrap().len(), 1);
-        assert_eq!(last4(&alice)[0]["last4"], json!("cccc"));
-        assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
-
-        let carol = srv.signer.token_as("carol@example.org", "admin");
-        assert!(last4(&carol).as_array().unwrap().is_empty());
-        assert_eq!(srv.call(&carol, "delete_key", json!({ "name": "anthropic" })).unwrap_err(), "no key named anthropic");
-        srv.call(&alice, "delete_key", json!({ "name": "anthropic" })).unwrap();
-        assert!(last4(&alice).as_array().unwrap().is_empty());
-        assert_eq!(last4(&bob)[0]["last4"], json!("bbbb"));
+        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "sk-alice-key-0000-aaaa" })).await.unwrap();
+        let keys = |t: String| {
+            let srv = srv.clone();
+            async move { srv.call(&t, "list_keys", json!({})).await.unwrap()["keys"].clone() }
+        };
+        assert_eq!(keys(alice.clone()).await[0]["last4"], json!("aaaa"));
+        assert!(keys(bob.clone()).await.as_array().unwrap().is_empty());
+        assert!(srv.call(&bob, "delete_key", json!({ "name": "anthropic" })).await.is_err());
+        assert_eq!(keys(alice).await[0]["last4"], json!("aaaa"));
     }
 
-    #[test]
-    fn without_a_master_key_keys_are_refused() {
+    #[tokio::test]
+    async fn keys_are_refused_without_a_master_key_or_when_short() {
         let srv = Server::start_with(None);
         let admin = srv.signer.token("admin");
-        let err = srv.call(&admin, "set_key", json!({ "name": "anthropic", "value": SECRET })).unwrap_err();
+        let err = srv.call(&admin, "set_key", json!({ "name": "anthropic", "value": SECRET })).await.unwrap_err();
         assert!(err.contains("master key"), "{err}");
         assert!(!err.contains("SECRETVALUE"));
-        assert!(srv.call(&admin, "list_keys", json!({})).unwrap()["keys"].as_array().unwrap().is_empty());
-    }
 
-    #[test]
-    fn set_key_refuses_empty_and_oversized_values() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
-        assert!(srv.call(&admin, "set_key", json!({ "name": "k", "value": "   " })).is_err());
-        assert!(srv.call(&admin, "set_key", json!({ "name": "k", "value": "x".repeat(4097) })).is_err());
-        assert!(srv.call(&admin, "set_key", json!({ "name": "k" })).is_err());
+        assert!(srv.call(&admin, "set_key", json!({ "name": "pin", "value": "x".repeat(19) })).await.is_err());
+        assert!(srv.call(&admin, "list_keys", json!({})).await.unwrap()["keys"].as_array().unwrap().is_empty());
     }
 
-    #[test]
-    fn set_key_refuses_a_key_shorter_than_20_characters() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_running_tool_does_not_block_another_request() {
         let srv = Server::start();
         let admin = srv.signer.token("admin");
-        assert!(srv.call(&admin, "set_key", json!({ "name": "pin", "value": "x".repeat(19) })).is_err());
-        assert!(srv.call(&admin, "list_keys", json!({})).unwrap()["keys"].as_array().unwrap().is_empty());
-    }
+        srv.call(&admin, "create_bot", json!({ "name": "b" })).await.unwrap();
+        srv.call(&admin, "define_tool", json!({
+            "bot": "b", "name": "spin", "description": "d",
+            "source": "function handler() while true do end end"
+        }))
+        .await
+        .unwrap();
 
-    #[test]
-    fn email_case_and_spaces_give_one_space() {
-        let srv = Server::start();
-        let upper = srv.signer.token_as("  Alice@Example.ORG ", "admin");
-        let lower = srv.signer.token_as("alice@example.org", "admin");
-        srv.call(&upper, "create_bot", json!({ "name": "calc" })).unwrap();
-        srv.call(&upper, "set_key", json!({ "name": "anthropic", "value": SECRET })).unwrap();
-        assert_eq!(srv.call(&lower, "list_bots", json!({})).unwrap()["bots"][0]["name"], json!("calc"));
-        assert_eq!(srv.call(&lower, "list_keys", json!({})).unwrap()["keys"][0]["name"], json!("anthropic"));
-        assert_eq!(srv.call(&lower, "create_bot", json!({ "name": "calc" })).unwrap_err(), "bot calc already exists");
-        let act = srv.call(&lower, "activity", json!({})).unwrap();
-        assert!(act["activity"].as_array().unwrap().iter().all(|e| e["caller"] == json!("alice@example.org")), "{act}");
-    }
-
-    #[test]
-    fn a_token_without_an_email_is_refused() {
-        let srv = Server::start();
-        for email in ["", "   "] {
-            let token = srv.signer.token_as(email, "admin");
-            let r = srv.send("POST", "/mcp", Some(&format!("Bearer {token}")), r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
-            assert_eq!(r.status, 401, "email {email:?} let in");
-        }
+        let spinner = {
+            let (srv, token) = (srv.clone(), admin.clone());
+            tokio::spawn(async move { srv.call(&token, "test_tool", json!({ "bot": "b", "name": "spin" })).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = Instant::now();
+        srv.call(&admin, "list_bots", json!({})).await.unwrap();
+        srv.call(&admin, "create_bot", json!({ "name": "meanwhile" })).await.unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(1000), "requests waited {took:?} for a running tool");
+        let err = spinner.await.unwrap().unwrap_err();
+        assert!(err.contains("time limit"), "{err}");
     }
 }

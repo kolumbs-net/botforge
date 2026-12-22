@@ -22,7 +22,7 @@ tower = "0.5.3"
 [dev-dependencies]
 base64 = "0.23.1"
 ring = "0.17.14"
-
+tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
 lto = true

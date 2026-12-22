@@ -399,8 +399,9 @@ mod tests {
         }
         assert!(define(&s, json!({ "name": "a".repeat(40) })).is_ok());
         assert!(define(&s, json!({ "name": "a_1" })).is_ok());
-        assert!(go(&s, "create_bot", json!({ "name": 5 })).unwrap_err().contains("must be a string"));
-        assert!(go(&s, "create_bot", json!({})).unwrap_err().contains("required"));
+        assert!(go(&s, "create_bot", json!({ "name": 5 })).unwrap_err().starts_with("invalid arguments:"));
+        assert!(go(&s, "create_bot", json!({})).unwrap_err().contains("missing field `name`"));
+        assert!(go(&s, "create_bot", json!({ "name": "x", "extra": 1 })).unwrap_err().contains("unknown field"));
     }
 
     #[test]
@@ -465,7 +466,7 @@ mod tests {
         let err = test_add(&s, json!({ "a": null, "b": 2 })).unwrap_err();
         assert!(err.contains("must be of type number"), "{err}");
         let err = test_add(&s, json!([2, 2])).unwrap_err();
-        assert_eq!(err, "arguments must be an object");
+        assert!(err.starts_with("invalid arguments:"), "{err}");
         assert_eq!(test_add(&s, json!({ "a": 1.5, "b": 2 })).unwrap()["result"], json!(3.5));
         // Extra arguments are passed through, unchecked.
         assert_eq!(test_add(&s, json!({ "a": 1, "b": 2, "c": "x" })).unwrap()["result"], json!(3));

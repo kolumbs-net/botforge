@@ -552,7 +552,7 @@ mod tests {
         let path = dir.join("bots.db");
         let path = path.to_str().unwrap();
         let _ = std::fs::remove_file(path);
-        // The bots table as first released: no model column, user_version 0.
+        // The bots table as first released: no provider, model or key_name, user_version 0.
         Connection::open(path)
             .unwrap()
             .execute_batch(
@@ -568,11 +568,14 @@ mod tests {
             )
             .unwrap();
         let s = Store::open(path).unwrap();
-        assert_eq!(s.bot("alice", "calculator").unwrap(), ("Does sums.".into(), String::new()));
-        s.set_model("alice", "calculator", "test-model").unwrap();
+        let bot = s.bot("alice", "calculator").unwrap();
+        assert_eq!((bot.instructions.as_str(), bot.provider.as_str()), ("Does sums.", ""));
+        s.set_model("alice", "calculator", "openai", "test-model", "work").unwrap();
         drop(s);
         let s = Store::open(path).unwrap();
-        assert_eq!(s.bot("alice", "calculator").unwrap(), ("Does sums.".into(), "test-model".into()));
+        let bot = s.bot("alice", "calculator").unwrap();
+        assert_eq!(bot.instructions, "Does sums.");
+        assert_eq!((bot.provider.as_str(), bot.model.as_str(), bot.key.as_str()), ("openai", "test-model", "work"));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }

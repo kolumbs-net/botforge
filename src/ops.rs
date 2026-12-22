@@ -690,14 +690,18 @@ mod tests {
     }
 
     #[test]
-    fn ask_bot_needs_your_own_key_and_your_own_bot() {
+    fn ask_bot_needs_a_model_your_own_key_and_your_own_bot() {
         let vault = crate::keys::Vault::from_hex(&"ab".repeat(32)).unwrap();
         let s = Mutex::new(Store::open(":memory:").unwrap().with_vault(Some(vault)));
         go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
-        // Neither call gets as far as the network: nobody here has a key.
+        // No call gets as far as the network: nobody here has a key.
         let ask = json!({ "bot": "calculator", "message": "2 + 2?" });
         let err = go(&s, "ask_bot", ask.clone()).unwrap_err();
-        assert!(err.contains("set_key") && err.contains("anthropic"), "{err}");
+        assert!(err.contains("no model yet") && err.contains("set_model"), "{err}");
+
+        go(&s, "set_model", json!({ "bot": "calculator", "provider": "openai", "model": "test-model" })).unwrap();
+        let err = go(&s, "ask_bot", ask.clone()).unwrap_err();
+        assert!(err.contains("set_key as openai"), "{err}");
 
         let other = Caller { email: "other@example.org".into(), role: Role::Admin };
         let err = call("ask_bot", ask.as_object().unwrap(), &other, &s).unwrap_err();

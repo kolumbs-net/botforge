@@ -86,6 +86,7 @@ fn as_text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::cell::RefCell;
 
     fn add_tool() -> Tool {
@@ -100,41 +101,26 @@ mod tests {
         }
     }
 
-    fn tool_use() -> Value {
-        json!({
-            "stop_reason": "tool_use",
-            "content": [
-                { "type": "thinking", "thinking": "I should add.", "signature": "c2ln" },
-                { "type": "text", "text": "Let me add." },
-                { "type": "tool_use", "id": "toolu_1", "name": "add", "input": { "a": 2, "b": 2 } }
-            ],
-            "usage": { "input_tokens": 100, "output_tokens": 20 }
-        })
-    }
-
-    fn end_turn(text: &str) -> Value {
-        json!({
-            "stop_reason": "end_turn",
-            "content": [{ "type": "text", "text": text }],
-            "usage": { "input_tokens": 130, "output_tokens": 5 }
-        })
-    }
-
     /// Ask a model that gives `replies` in turn; also returns the requests it got.
-    fn ask(replies: &[Value], run_tool: impl Fn(&str, &Value) -> Result<Value, String>) -> (Answer, Vec<Value>) {
+    fn ask(
+        provider: Provider,
+        replies: &[Value],
+        run_tool: impl Fn(&str, &Value) -> Result<Value, String>,
+    ) -> (Answer, Vec<Value>) {
         let requests = RefCell::new(Vec::new());
         let send = |body: &Value| {
             let mut seen = requests.borrow_mut();
             seen.push(body.clone());
             Ok(replies[seen.len() - 1].clone())
         };
-        let answer = answer("test-model", "Does sums.", &[add_tool()], "2 + 2?", send, run_tool).unwrap();
+        let answer = answer(provider, "test-model", "Does sums.", &[add_tool()], "2 + 2?", send, run_tool).unwrap();
         (answer, requests.into_inner())
     }
 
-    #[test]
-    fn the_model_calls_a_tool_and_then_answers() {
-        let (out, requests) = ask(&[tool_use(), end_turn("It is 4.")], |name, args| {
+    /// The model calls `add` with 2 and 2 and then answers: what every provider
+    /// must give, whatever its format. Returns the two requests.
+    fn adds_and_answers(provider: Provider, replies: &[Value]) -> Vec<Value> {
+        let (out, requests) = ask(provider, replies, |name, args| {
             assert_eq!((name, args), ("add", &json!({ "a": 2, "b": 2 })));
             Ok(json!(4))
         });
@@ -144,15 +130,40 @@ mod tests {
             json!([{ "tool": "add", "arguments": { "a": 2, "b": 2 }, "ok": true, "result": 4 }])
         );
         assert_eq!((out.usage.model_calls, out.usage.input_tokens, out.usage.output_tokens), (2, 230, 25));
-
         assert_eq!(requests.len(), 2);
+        requests
+    }
+
+    fn anthropic_replies() -> [Value; 2] {
+        [
+            json!({
+                "stop_reason": "tool_use",
+                "content": [
+                    { "type": "thinking", "thinking": "I should add.", "signature": "c2ln" },
+                    { "type": "text", "text": "Let me add." },
+                    { "type": "tool_use", "id": "toolu_1", "name": "add", "input": { "a": 2, "b": 2 } }
+                ],
+                "usage": { "input_tokens": 100, "output_tokens": 20 }
+            }),
+            json!({
+                "stop_reason": "end_turn",
+                "content": [{ "type": "text", "text": "It is 4." }],
+                "usage": { "input_tokens": 130, "output_tokens": 5 }
+            }),
+        ]
+    }
+
+    #[test]
+    fn anthropic_calls_a_tool_and_then_answers() {
+        let replies = anthropic_replies();
+        let requests = adds_and_answers(Provider::Anthropic, &replies);
         assert_eq!(requests[0]["system"], json!("Does sums."));
         assert_eq!(requests[0]["tools"][0]["name"], json!("add"));
         assert_eq!(
             requests[1]["messages"],
             json!([
                 { "role": "user", "content": "2 + 2?" },
-                { "role": "assistant", "content": tool_use()["content"] },
+                { "role": "assistant", "content": replies[0]["content"] },
                 { "role": "user", "content": [
                     { "type": "tool_result", "tool_use_id": "toolu_1", "content": "4", "is_error": false }
                 ] }
@@ -161,9 +172,74 @@ mod tests {
     }
 
     #[test]
+    fn openai_calls_a_tool_and_then_answers() {
+        let replies = [
+            json!({
+                "status": "completed",
+                "output": [
+                    { "type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "b3BhcXVl" },
+                    { "type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "add",
+                      "arguments": "{\"a\":2,\"b\":2}", "status": "completed" }
+                ],
+                "usage": { "input_tokens": 100, "output_tokens": 20 }
+            }),
+            json!({
+                "status": "completed",
+                "output": [{ "type": "message", "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "It is 4." }] }],
+                "usage": { "input_tokens": 130, "output_tokens": 5 }
+            }),
+        ];
+        let requests = adds_and_answers(Provider::OpenAi, &replies);
+        assert_eq!(requests[0]["instructions"], json!("Does sums."));
+        assert_eq!(requests[0]["tools"][0]["name"], json!("add"));
+        assert_eq!(
+            requests[1]["input"],
+            json!([
+                { "role": "user", "content": "2 + 2?" },
+                replies[0]["output"][0],
+                replies[0]["output"][1],
+                { "type": "function_call_output", "call_id": "call_1", "output": "4" }
+            ])
+        );
+    }
+
+    #[test]
+    fn gemini_calls_a_tool_and_then_answers() {
+        let replies = [
+            json!({
+                "choices": [{ "finish_reason": "tool_calls", "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": { "name": "add", "arguments": "{\"a\":2,\"b\":2}" },
+                        "extra_content": { "google": { "thought_signature": "c2ln" } }
+                    }]
+                } }],
+                "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+            }),
+            json!({
+                "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "It is 4." } }],
+                "usage": { "prompt_tokens": 130, "completion_tokens": 5 }
+            }),
+        ];
+        let requests = adds_and_answers(Provider::Gemini, &replies);
+        assert_eq!(requests[0]["tools"][0]["function"]["name"], json!("add"));
+        assert_eq!(
+            requests[1]["messages"],
+            json!([
+                { "role": "system", "content": "Does sums." },
+                { "role": "user", "content": "2 + 2?" },
+                replies[0]["choices"][0]["message"],
+                { "role": "tool", "tool_call_id": "call_1", "content": "4" }
+            ])
+        );
+    }
+
+    #[test]
     fn a_failed_tool_goes_back_as_an_error_and_the_loop_goes_on() {
-        let (out, requests) = ask(&[tool_use(), end_turn("I could not add.")], |_, _| Err("kaput".into()));
-        assert_eq!(out.answer, "I could not add.");
+        let (out, requests) = ask(Provider::Anthropic, &anthropic_replies(), |_, _| Err("kaput".into()));
+        assert_eq!(out.answer, "It is 4.");
         assert!(!out.tool_calls[0].ok);
         let result = &requests[1]["messages"][2]["content"][0];
         assert_eq!(result["is_error"], json!(true));

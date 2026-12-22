@@ -311,7 +311,7 @@ pub(crate) mod tests {
             ("define_tool", json!({ "bot": "calculator", "name": "x", "description": "d", "source": "function handler() end" })),
             ("set_key", json!({ "name": "anthropic", "value": "sk-reader-0123456789-abcd" })),
             ("delete_key", json!({ "name": "anthropic" })),
-            ("set_model", json!({ "bot": "calculator", "model": "claude-sonnet-5-6" })),
+            ("set_model", json!({ "bot": "calculator", "provider": "anthropic", "model": "test-model" })),
             ("ask_bot", json!({ "bot": "calculator", "message": "hello" })),
         ] {
             let err = srv.call(&reader, tool, args).await.unwrap_err();

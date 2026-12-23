@@ -1,5 +1,5 @@
-//! The profile page: a small site, on an address of its own, where a signed-in
-//! user adds, replaces and deletes their API keys, so no key has to pass
+//! The profile page: a small site at the root of botforge's address, where a
+//! signed-in user adds, replaces and deletes their API keys, so no key has to pass
 //! through a chat.
 //!
 //! The browser signs in through the same sign-in server as MCP clients, as an
@@ -61,13 +61,13 @@ pub struct Web {
 }
 
 impl Web {
-    /// `url` is the page's address as browsers see it. It must be a whole
+    /// `url` is botforge's address as browsers see it. It must be a whole
     /// host: cookies and the origin check cover everything on it.
     pub fn new(url: &str, auth: Auth, store: Arc<Mutex<Store>>, post: Post) -> Result<Self, String> {
         let url = url.trim_end_matches('/');
         let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
         if !host.is_some_and(|h| !h.is_empty() && !h.contains(['/', '?', '#', '@'])) {
-            return Err(format!("{url:?} is not an address like https://bots.example.org"));
+            return Err(format!("{url:?} is not a host of its own, like https://bots.example.org"));
         }
         let issuer = auth.issuer.clone().ok_or("the profile page needs a sign-in server")?;
         Ok(Self {

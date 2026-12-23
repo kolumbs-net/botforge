@@ -41,12 +41,10 @@ jobs:
         env:
           AUTH_ISSUER: ${{ vars.BOTFORGE_AUTH_ISSUER }}
           PUBLIC_URL: ${{ vars.BOTFORGE_PUBLIC_URL }}
-          # The profile page's own address; without it there is no page.
-          WEB_URL: ${{ vars.BOTFORGE_WEB_URL }}
         run: |
           test -n "$AUTH_ISSUER" && test -n "$PUBLIC_URL" || { echo "set the repository variables BOTFORGE_AUTH_ISSUER and BOTFORGE_PUBLIC_URL"; exit 1; }
           umask 027
-          printf "BOTFORGE_AUTH_ISSUER='%s'\nBOTFORGE_PUBLIC_URL='%s'\nBOTFORGE_WEB_URL='%s'\n" "$AUTH_ISSUER" "$PUBLIC_URL" "$WEB_URL" > "$SLOT/env.new"
+          printf "BOTFORGE_AUTH_ISSUER='%s'\nBOTFORGE_PUBLIC_URL='%s'\n" "$AUTH_ISSUER" "$PUBLIC_URL" > "$SLOT/env.new"
           mv "$SLOT/env.new" "$SLOT/env"
 
       # The master key that seals users' API keys: a secret, readable only by

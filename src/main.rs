@@ -39,20 +39,14 @@ async fn main() {
     }
 
     let store = Arc::new(Mutex::new(store));
-    // The profile page is a site of its own, on its own address; without
-    // both settings there is none.
-    let (web_url, web_addr) = (var("BOTFORGE_WEB_URL", ""), var("BOTFORGE_WEB_ADDR", ""));
-    if !web_url.trim().is_empty() && !web_addr.trim().is_empty() {
-        let web = web::Web::new(web_url.trim(), Auth::from_env(), store.clone(), web::post_over_https())
-            .unwrap_or_else(|e| fatal(&format!("BOTFORGE_WEB_URL: {e}")));
-        tokio::spawn(serve(web_addr, web::app(web)));
+    let mut app = app(store.clone(), Auth::from_env());
+    // The profile page is the root of the same address, so it needs a host
+    // name that is botforge's alone.
+    match web::Web::new(&var("BOTFORGE_PUBLIC_URL", "http://localhost:9700"), Auth::from_env(), store, web::post_over_https()) {
+        Ok(web) => app = app.merge(web::app(web)),
+        Err(e) => eprintln!("botforge: running without the profile page: {e}"),
     }
-    serve(addr, app(store, Auth::from_env())).await;
-}
 
-/// Serve `app` on `addr`. Never returns: a server that cannot run ends the
-/// process, so the service manager sees it.
-async fn serve(addr: String, app: Router) {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| fatal(&format!("cannot listen on {addr}: {e}")));
@@ -66,7 +60,7 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// The whole HTTP surface: the protected-resource metadata, and the MCP
+/// What MCP clients use: the protected-resource metadata, and the MCP
 /// endpoint behind the sign-in layer.
 fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
     let auth = Arc::new(auth);

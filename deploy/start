@@ -16,4 +16,8 @@ done
 # The web server runs on this host and proxies to localhost.
 export BOTFORGE_ADDR="127.0.0.1:${PORT:?PORT is not set}"
 export BOTFORGE_DB="${STATE_DIRECTORY:?STATE_DIRECTORY is not set}/botforge-engine.db"
+# The profile page has a port of its own, once the slot provides one.
+if [ -n "${WEB_PORT:-}" ]; then
+    export BOTFORGE_WEB_ADDR="127.0.0.1:$WEB_PORT"
+fi
 exec "$release/botforge"

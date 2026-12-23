@@ -5,9 +5,11 @@ mod agent;
 mod keys;
 mod lua;
 mod mcp;
+mod net;
 mod ops;
 mod provider;
 mod store;
+mod web;
 
 use std::sync::{Arc, Mutex};
 
@@ -36,10 +38,24 @@ async fn main() {
         eprintln!("botforge: master key rotation: {rotated} keys sealed again, {unreadable} open with neither key");
     }
 
+    let store = Arc::new(Mutex::new(store));
+    // The profile page is a site of its own, on its own address; without
+    // both settings there is none.
+    let (web_url, web_addr) = (var("BOTFORGE_WEB_URL", ""), var("BOTFORGE_WEB_ADDR", ""));
+    if !web_url.trim().is_empty() && !web_addr.trim().is_empty() {
+        let web = web::Web::new(web_url.trim(), Auth::from_env(), store.clone(), web::post_over_https())
+            .unwrap_or_else(|e| fatal(&format!("BOTFORGE_WEB_URL: {e}")));
+        tokio::spawn(serve(web_addr, web::app(web)));
+    }
+    serve(addr, app(store, Auth::from_env())).await;
+}
+
+/// Serve `app` on `addr`. Never returns: a server that cannot run ends the
+/// process, so the service manager sees it.
+async fn serve(addr: String, app: Router) {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| fatal(&format!("cannot listen on {addr}: {e}")));
-    let app = app(Arc::new(Mutex::new(store)), Auth::from_env());
     if let Err(e) = axum::serve(listener, app).await {
         fatal(&format!("server stopped: {e}"));
     }

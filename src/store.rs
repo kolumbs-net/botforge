@@ -58,6 +58,13 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE bots ADD COLUMN provider TEXT NOT NULL DEFAULT '';
      ALTER TABLE bots ADD COLUMN model TEXT NOT NULL DEFAULT '';
      ALTER TABLE bots ADD COLUMN key_name TEXT NOT NULL DEFAULT ''",
+    // 2: the profile page's own client id at the sign-in server.
+    "CREATE TABLE oauth_clients (
+       issuer    TEXT NOT NULL,
+       callback  TEXT NOT NULL,
+       client_id TEXT NOT NULL,
+       PRIMARY KEY (issuer, callback)
+     )",
 ];
 
 #[derive(Serialize)]
@@ -197,6 +204,28 @@ impl Store {
             .execute("DELETE FROM keys WHERE owner = ?1 AND name = ?2", params![owner, name])
             .map_err(db_err)?;
         if n == 0 { Err(format!("no key named {name}")) } else { Ok(()) }
+    }
+
+    /// The client id the profile page registered at `issuer` for `callback`.
+    pub fn oauth_client(&self, issuer: &str, callback: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT client_id FROM oauth_clients WHERE issuer = ?1 AND callback = ?2",
+                params![issuer, callback],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)
+    }
+
+    pub fn put_oauth_client(&self, issuer: &str, callback: &str, id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO oauth_clients (issuer, callback, client_id) VALUES (?1, ?2, ?3)",
+                params![issuer, callback, id],
+            )
+            .map(|_| ())
+            .map_err(db_err)
     }
 
     /// Seal again with the current master key every key that only the

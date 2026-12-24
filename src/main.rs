@@ -5,9 +5,11 @@ mod agent;
 mod keys;
 mod lua;
 mod mcp;
+mod net;
 mod ops;
 mod provider;
 mod store;
+mod web;
 
 use std::sync::{Arc, Mutex};
 
@@ -36,10 +38,18 @@ async fn main() {
         eprintln!("botforge: master key rotation: {rotated} keys sealed again, {unreadable} open with neither key");
     }
 
+    let store = Arc::new(Mutex::new(store));
+    let mut app = app(store.clone(), Auth::from_env());
+    // The profile page is the root of the same address, so it needs a host
+    // name that is botforge's alone.
+    match web::Web::new(&var("BOTFORGE_PUBLIC_URL", "http://localhost:9700"), Auth::from_env(), store, web::post_over_https()) {
+        Ok(web) => app = app.merge(web::app(web)),
+        Err(e) => eprintln!("botforge: running without the profile page: {e}"),
+    }
+
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| fatal(&format!("cannot listen on {addr}: {e}")));
-    let app = app(Arc::new(Mutex::new(store)), Auth::from_env());
     if let Err(e) = axum::serve(listener, app).await {
         fatal(&format!("server stopped: {e}"));
     }
@@ -50,7 +60,7 @@ fn fatal(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// The whole HTTP surface: the protected-resource metadata, and the MCP
+/// What MCP clients use: the protected-resource metadata, and the MCP
 /// endpoint behind the sign-in layer.
 fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
     let auth = Arc::new(auth);

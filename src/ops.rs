@@ -348,7 +348,7 @@ fn checked(field: &str, name: String) -> Result<String, String> {
 
 /// Bot and tool names become function names for the model later, so they are
 /// kept to what every provider accepts.
-fn valid_name(s: &str) -> bool {
+pub fn valid_name(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some('a'..='z'))
         && s.len() <= 40

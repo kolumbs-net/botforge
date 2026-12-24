@@ -3,7 +3,6 @@
 //! format, and a reply into a [`Turn`], so the loop in `agent` knows no
 //! provider. A new provider with a known format is one more line in `spec`.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::schemars::{self, JsonSchema};
@@ -201,16 +200,7 @@ impl Provider {
     fn post(self, key: &str, body: &Value) -> Result<(u16, Value), String> {
         let (wire, url) = self.spec();
         let name = self.name();
-        let tls = ureq::tls::TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .build();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(CALL_TIMEOUT))
-            .http_status_as_error(false)
-            .tls_config(tls)
-            .build()
-            .into();
-        let request = agent.post(url).header("content-type", "application/json");
+        let request = crate::net::client(CALL_TIMEOUT).post(url).header("content-type", "application/json");
         let request = if wire == Wire::Messages {
             request.header("x-api-key", key.trim()).header("anthropic-version", "2023-06-01")
         } else {

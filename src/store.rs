@@ -1,11 +1,13 @@
 //! SQLite: bots, their tools, and the activity log. Every row belongs to one
-//! owner (the signed-in user), and every query is scoped to it: users never
-//! see or touch each other's bots.
+//! owner (the signed-in user), and every query is scoped to it. The exceptions
+//! are [`Store::bot_open_to`] and [`Store::shared_with`], which reach a bot its
+//! owner has opened to others: they may ask it, never see inside or change it.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::keys::Vault;
-use serde::Serialize;
+use rmcp::schemars::{self, JsonSchema};
+use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
 
 const SCHEMA: &str = "
@@ -65,10 +67,69 @@ const MIGRATIONS: &[&str] = &[
        client_id TEXT NOT NULL,
        PRIMARY KEY (issuer, callback)
      )",
+    // 3: a lasting id for each bot, and who besides its owner may use it.
+    // Every bot starts closed.
+    "ALTER TABLE bots ADD COLUMN id TEXT NOT NULL DEFAULT '';
+     UPDATE bots SET id = 'b-' || lower(hex(randomblob(8)));
+     CREATE UNIQUE INDEX bots_id ON bots(id);
+     ALTER TABLE bots ADD COLUMN signed_in TEXT NOT NULL DEFAULT 'nobody';
+     ALTER TABLE bots ADD COLUMN anonymous INTEGER NOT NULL DEFAULT 0;
+     CREATE TABLE bot_people (
+       owner TEXT NOT NULL,
+       bot   TEXT NOT NULL,
+       email TEXT NOT NULL,
+       PRIMARY KEY (owner, bot, email),
+       FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
+     );
+     CREATE INDEX bot_people_email ON bot_people(email)",
 ];
+
+/// Which signed-in users, besides the owner, may use a bot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SignedIn {
+    Nobody,
+    Listed,
+    Anyone,
+}
+
+impl SignedIn {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Nobody => "nobody",
+            Self::Listed => "listed",
+            Self::Anyone => "anyone",
+        }
+    }
+
+    /// Anything unknown is read as closed.
+    fn from_name(s: &str) -> Self {
+        [Self::Listed, Self::Anyone].into_iter().find(|v| v.name() == s).unwrap_or(Self::Nobody)
+    }
+}
+
+/// Who may use a bot besides its owner, who always may.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Access {
+    pub signed_in: SignedIn,
+    /// Counts only while `signed_in` is `listed`.
+    pub people: Vec<String>,
+    pub anonymous: bool,
+}
+
+/// Someone else's bot, as a person it is shared with sees it.
+#[derive(Debug, Serialize)]
+pub struct SharedBot {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+}
 
 #[derive(Serialize)]
 pub struct Bot {
+    /// Never changes and never comes back: a bot made again under the same
+    /// name has another one.
+    pub id: String,
     pub name: String,
     pub instructions: String,
     /// What it thinks with; all empty until chosen with set_model.
@@ -76,6 +137,7 @@ pub struct Bot {
     pub model: String,
     pub key: String,
     pub tools: Vec<String>,
+    pub access: Access,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -123,7 +185,7 @@ fn db_err(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at";
+const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous";
 
 fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -135,6 +197,12 @@ fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
         tools: Vec::new(),
         created_at: r.get(5)?,
         updated_at: r.get(6)?,
+        id: r.get(7)?,
+        access: Access {
+            signed_in: SignedIn::from_name(&r.get::<_, String>(8)?),
+            people: Vec::new(),
+            anonymous: r.get(9)?,
+        },
     })
 }
 
@@ -280,7 +348,8 @@ impl Store {
     pub fn create_bot(&self, owner: &str, name: &str, instructions: &str) -> Result<(), String> {
         let ts = now();
         match self.conn.execute(
-            "INSERT INTO bots (owner, name, instructions, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+            "INSERT INTO bots (owner, name, instructions, created_at, updated_at, id)
+             VALUES (?1, ?2, ?3, ?4, ?4, 'b-' || lower(hex(randomblob(8))))",
             params![owner, name, instructions, ts],
         ) {
             Ok(_) => Ok(()),
@@ -316,7 +385,7 @@ impl Store {
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
-    /// One bot, without its tool names.
+    /// One bot, without its tool names and listed people.
     pub fn bot(&self, owner: &str, name: &str) -> Result<Bot, String> {
         self.conn
             .query_row(
@@ -346,8 +415,87 @@ impl Store {
         let mut bots = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
         for bot in &mut bots {
             bot.tools = self.tools(owner, &bot.name)?.into_iter().map(|t| t.name).collect();
+            bot.access.people = self.people(owner, &bot.name)?;
         }
         Ok(bots)
+    }
+
+    fn people(&self, owner: &str, bot: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT email FROM bot_people WHERE owner = ?1 AND bot = ?2 ORDER BY email")
+            .map_err(db_err)?;
+        let rows = stmt.query_map(params![owner, bot], |r| r.get(0)).map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+    }
+
+    /// Change who may use a bot; what is `None` stays as it is. `people`
+    /// replaces the whole list. Returns the access as it is afterwards.
+    pub fn set_access(
+        &self,
+        owner: &str,
+        name: &str,
+        signed_in: Option<SignedIn>,
+        people: Option<&[String]>,
+        anonymous: Option<bool>,
+    ) -> Result<Access, String> {
+        // All or nothing: dropped before the commit, it leaves no half change.
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let n = tx
+            .execute(
+                "UPDATE bots SET signed_in = coalesce(?3, signed_in), anonymous = coalesce(?4, anonymous), updated_at = ?5
+                 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, signed_in.map(SignedIn::name), anonymous, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err(no_bot(name));
+        }
+        if let Some(people) = people {
+            tx.execute("DELETE FROM bot_people WHERE owner = ?1 AND bot = ?2", params![owner, name]).map_err(db_err)?;
+            for email in people {
+                tx.execute(
+                    "INSERT OR IGNORE INTO bot_people (owner, bot, email) VALUES (?1, ?2, ?3)",
+                    params![owner, name, email],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        let people = self.people(owner, name)?;
+        Ok(Access { people, ..self.bot(owner, name)?.access })
+    }
+
+    /// The owner and name of the bot with this id, if the signed-in user
+    /// `email` may use it. A bot that is closed to them looks like none.
+    pub fn bot_open_to(&self, email: &str, id: &str) -> Result<(String, String), String> {
+        self.conn
+            .query_row(
+                "SELECT owner, name FROM bots b WHERE id = ?1 AND (
+                   owner = ?2 OR signed_in = 'anyone' OR (signed_in = 'listed' AND EXISTS (
+                     SELECT 1 FROM bot_people p WHERE p.owner = b.owner AND p.bot = b.name AND p.email = ?2)))",
+                params![id, email],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| format!("no bot with id {id} is open to you"))
+    }
+
+    /// Other people's bots that list `email`. Bots open to anyone signed in
+    /// are not listed: their owner passes on the id.
+    pub fn shared_with(&self, email: &str) -> Result<Vec<SharedBot>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT b.id, b.name, b.owner FROM bot_people p JOIN bots b ON b.owner = p.owner AND b.name = p.bot
+                 WHERE p.email = ?1 AND b.owner != ?1 AND b.signed_in = 'listed' ORDER BY b.owner, b.name",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![email], |r| Ok(SharedBot { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)? }))
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
     fn bot_exists(&self, owner: &str, name: &str) -> Result<bool, String> {
@@ -599,11 +747,14 @@ mod tests {
         let s = Store::open(path).unwrap();
         let bot = s.bot("alice", "calculator").unwrap();
         assert_eq!((bot.instructions.as_str(), bot.provider.as_str()), ("Does sums.", ""));
+        assert_eq!((bot.access.signed_in, bot.access.anonymous), (SignedIn::Nobody, false));
+        let id = bot.id;
+        assert!(id.starts_with("b-") && id.len() == 18, "{id}");
         s.set_model("alice", "calculator", "openai", "test-model", "work").unwrap();
         drop(s);
         let s = Store::open(path).unwrap();
         let bot = s.bot("alice", "calculator").unwrap();
-        assert_eq!(bot.instructions, "Does sums.");
+        assert_eq!((bot.instructions.as_str(), &bot.id), ("Does sums.", &id));
         assert_eq!((bot.provider.as_str(), bot.model.as_str(), bot.key.as_str()), ("openai", "test-model", "work"));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);

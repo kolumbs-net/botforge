@@ -23,7 +23,8 @@ with list_bots. To give a bot a tool, write it with define_tool, then try it wit
 before relying on it. ask_bot lets the bot itself answer: its model reads the message and \
 uses its tools. That needs a model chosen with set_model and the user's API key \
 for that provider. The user adds keys on botforge's profile page, in a browser at this \
-server's address without /mcp. Never ask for a key in the chat.";
+server's address without /mcp. Never ask for a key in the chat. A bot is its owner's alone until \
+set_access opens it to others.";
 
 struct ToolDef {
     name: &'static str,
@@ -46,7 +47,7 @@ const fn def(
 }
 
 const TOOLS: &[ToolDef] = &[
-    def("list_bots", "Your bots, with their instructions and tool names.",
+    def("list_bots", "Your bots, with their instructions, tool names and who may use them, and the bots others share with you by listing you.",
         Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
     def("create_bot", "Create a bot. Its instructions are what it is for and how it behaves.",
         Role::Admin, schema_for_type::<ops::CreateBot>, false, false),
@@ -66,8 +67,11 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::TestTool>, false, false),
     def("set_model", "Choose what a bot thinks with: a provider, one of its models, and which of your stored keys to use.",
         Role::Admin, schema_for_type::<ops::SetModel>, false, false),
-    def("ask_bot", "Ask a bot something. Its own model answers, following its instructions and using its tools; the result also lists the tools it called and the tokens used. Billed to your API key at the provider.",
-        Role::Admin, schema_for_type::<ops::AskBot>, false, false),
+    def("set_access", "Choose who may use a bot besides you: other signed-in users, anonymous visitors, or nobody (as every bot starts). What you leave out stays as it is. Others can only ask the bot, by its id: they never get its instructions, tools or settings, though a bot may repeat its instructions when asked, so keep secrets out of them. Their questions are billed to your API key and show in your activity log.",
+        Role::Admin, schema_for_type::<ops::SetAccess>, false, false),
+    // Readers may ask bots shared with them; ops refuses them their own.
+    def("ask_bot", "Ask a bot something: your own, or one that is open to you. Its own model answers, following its instructions and using its tools; for your own bot the result also lists the tools it called and the tokens used. Billed to the API key of the bot's owner, who can read what you ask.",
+        Role::Reader, schema_for_type::<ops::AskBot>, false, false),
     def("list_keys", "Your stored API keys: name, last 4 characters and when it was set. Never the keys themselves. Keys are added and replaced on botforge's profile page, in a browser.",
         Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
     def("delete_key", "Delete one of your stored API keys. Cannot be undone.",

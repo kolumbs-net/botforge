@@ -11,16 +11,17 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
-use crate::access::Caller;
+use crate::access::{Caller, Role};
 use crate::agent;
 use crate::lua;
 use crate::provider::Provider;
-use crate::store::{Store, Tool};
+use crate::store::{SignedIn, Store, Tool};
 
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_KEY: usize = 4096;
 const MAX_MESSAGE: usize = 100_000;
+const MAX_PEOPLE: usize = 200;
 /// Real API keys are long; a short value is a mistake, and its last 4
 /// characters would give most of it away.
 const MIN_KEY_CHARS: usize = 20;
@@ -103,7 +104,23 @@ pub struct SetModel {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SetAccess {
+    pub bot: String,
+    /// Which other signed-in users may use the bot: nobody, only the listed people, or anyone who can sign in here
+    #[serde(default)]
+    pub signed_in: Option<SignedIn>,
+    /// The email addresses people sign in with. Replaces the whole list; counts only while signed_in is listed
+    #[serde(default)]
+    pub people: Option<Vec<String>>,
+    /// Whether visitors who are not signed in may use the bot. Stored for now: there is no way in for them yet
+    #[serde(default)]
+    pub anonymous: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AskBot {
+    /// Your bot's name, or the id (b-...) of a bot that is open to you
     pub bot: String,
     /// What to ask or tell the bot. Each message stands alone: the bot does not remember earlier ones.
     pub message: String,
@@ -139,7 +156,8 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
     match name {
         "list_bots" => {
             let NoArgs {} = parse(args)?;
-            Ok(json!({ "bots": lock().bots(me)? }))
+            let store = lock();
+            Ok(json!({ "bots": store.bots(me)?, "shared_with_you": store.shared_with(me)? }))
         }
         "create_bot" => {
             let a: CreateBot = parse(args)?;
@@ -227,41 +245,33 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 Ok((json!({ "updated": bot, "provider": provider, "model": a.model, "key": key }), detail))
             })
         }
-        "ask_bot" => {
-            let a: AskBot = parse(args)?;
+        "set_access" => {
+            let a: SetAccess = parse(args)?;
             let bot = checked("bot", a.bot)?;
             logged(store, caller, name, Some(&bot), || {
-                if a.message.trim().is_empty() || a.message.len() > MAX_MESSAGE {
-                    return Err(format!("message must be 1 to {MAX_MESSAGE} bytes"));
-                }
-                // Everything is read first; the lock is not held while the bot thinks.
-                let (stored, provider, tools, key) = {
-                    let store = lock();
-                    let stored = store.bot(me, &bot)?;
-                    let provider = Provider::from_name(&stored.provider)
-                        .ok_or_else(|| format!("bot {bot} has no model yet: choose one with set_model"))?;
-                    let tools = store.tools(me, &bot)?;
-                    let key = store
-                        .key(me, &stored.key)
-                        .map_err(|e| format!("{e}: add your {} API key as {} on botforge's profile page, in a browser", provider.name(), stored.key))?;
-                    (stored, provider, tools, key)
-                };
-                let answer = agent::answer(
-                    provider,
-                    &stored.model,
-                    &stored.instructions,
-                    &tools,
-                    &a.message,
-                    |body| provider.call(&key, body),
-                    |tool, arguments| {
-                        let stored = lock().tool(me, &bot, tool)?;
-                        run_tool(&stored, arguments, caller).map(|o| o.result)
-                    },
-                )?;
-                let used: Vec<&str> = answer.tool_calls.iter().map(|c| c.tool.as_str()).collect();
-                let detail = format!("{:?} → {:?} (tools: {})", a.message, answer.answer, used.join(", "));
-                Ok((serde_json::to_value(answer).map_err(|e| e.to_string())?, detail))
+                let people = a.people.map(emails).transpose()?;
+                let access = lock().set_access(me, &bot, a.signed_in, people.as_deref(), a.anonymous)?;
+                let detail = serde_json::to_string(&access).map_err(|e| e.to_string())?;
+                Ok((json!({ "updated": bot, "access": access }), detail))
             })
+        }
+        "ask_bot" => {
+            let a: AskBot = parse(args)?;
+            if a.message.trim().is_empty() || a.message.len() > MAX_MESSAGE {
+                return Err(format!("message must be 1 to {MAX_MESSAGE} bytes"));
+            }
+            // An id has a hyphen and a name cannot, so the two never mix.
+            let (owner, bot) = if a.bot.starts_with("b-") {
+                lock().bot_open_to(me, &a.bot)?
+            } else {
+                (me.to_string(), checked("bot", a.bot)?)
+            };
+            if owner == me && caller.role < Role::Admin {
+                return Err("forbidden: your role may only ask bots that others share with you".into());
+            }
+            // It is the owner's bot, key and activity log, whoever asks.
+            let outcome = logged_for(store, &owner, caller, name, Some(&bot), || ask(store, &owner, &bot, &a.message, caller));
+            if owner == me { outcome } else { for_guest(outcome) }
         }
         "set_key" => {
             let a: SetKey = parse(args)?;
@@ -296,6 +306,65 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
     }
 }
 
+/// Let a bot answer. Its instructions, tools and key are its owner's; its
+/// tools learn who is asking.
+fn ask(store: &Mutex<Store>, owner: &str, bot: &str, message: &str, caller: &Caller) -> Result<(Value, String), String> {
+    let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
+    // Everything is read first; the lock is not held while the bot thinks.
+    let (stored, provider, tools, key) = {
+        let store = lock();
+        let stored = store.bot(owner, bot)?;
+        let provider = Provider::from_name(&stored.provider)
+            .ok_or_else(|| format!("bot {bot} has no model yet: choose one with set_model"))?;
+        let tools = store.tools(owner, bot)?;
+        let key = store
+            .key(owner, &stored.key)
+            .map_err(|e| format!("{e}: add your {} API key as {} on botforge's profile page, in a browser", provider.name(), stored.key))?;
+        (stored, provider, tools, key)
+    };
+    let answer = agent::answer(
+        provider,
+        &stored.model,
+        &stored.instructions,
+        &tools,
+        message,
+        |body| provider.call(&key, body),
+        |tool, arguments| {
+            let stored = lock().tool(owner, bot, tool)?;
+            run_tool(&stored, arguments, caller).map(|o| o.result)
+        },
+    )?;
+    let used: Vec<&str> = answer.tool_calls.iter().map(|c| c.tool.as_str()).collect();
+    let detail = format!("{message:?} → {:?} (tools: {})", answer.answer, used.join(", "));
+    Ok((serde_json::to_value(answer).map_err(|e| e.to_string())?, detail))
+}
+
+/// What someone who does not own the bot gets back: the answer alone. Its
+/// tools, model and errors are the owner's business.
+fn for_guest(outcome: Result<Value, String>) -> Result<Value, String> {
+    match outcome {
+        Ok(v) => Ok(json!({ "answer": v["answer"] })),
+        Err(_) => Err("the bot could not answer; its owner can see why in their activity log".into()),
+    }
+}
+
+/// Addresses as the sign-in layer writes them.
+fn emails(people: Vec<String>) -> Result<Vec<String>, String> {
+    if people.len() > MAX_PEOPLE {
+        return Err(format!("at most {MAX_PEOPLE} people"));
+    }
+    people
+        .into_iter()
+        .map(|p| {
+            let email = p.trim().to_lowercase();
+            let valid = email.len() <= 254
+                && !email.contains(|c: char| c.is_whitespace() || c.is_control())
+                && email.split_once('@').is_some_and(|(user, host)| !user.is_empty() && !host.is_empty() && !host.contains('@'));
+            if valid { Ok(email) } else { Err(format!("{p:?} is not an email address")) }
+        })
+        .collect()
+}
+
 /// Run a stored tool in the sandbox, after checking the arguments.
 fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
     check_arguments(&tool.params, arguments)?;
@@ -319,6 +388,18 @@ fn logged(
     bot: Option<&str>,
     f: impl FnOnce() -> Result<(Value, String), String>,
 ) -> Result<Value, String> {
+    logged_for(store, &caller.email, caller, op, bot, f)
+}
+
+/// The same, in the log of `owner`, whose bot `caller` is using.
+fn logged_for(
+    store: &Mutex<Store>,
+    owner: &str,
+    caller: &Caller,
+    op: &str,
+    bot: Option<&str>,
+    f: impl FnOnce() -> Result<(Value, String), String>,
+) -> Result<Value, String> {
     let outcome = f();
     let (ok, detail) = match &outcome {
         Ok((_, d)) => (true, d.clone()),
@@ -327,7 +408,7 @@ fn logged(
     store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record(&caller.email, &caller.email, op, bot, ok, &detail);
+        .record(owner, &caller.email, op, bot, ok, &detail);
     outcome.map(|(v, _)| v)
 }
 
@@ -705,5 +786,103 @@ mod tests {
         let other = Caller { email: "other@example.org".into(), role: Role::Admin };
         let err = call("ask_bot", ask.as_object().unwrap(), &other, &s).unwrap_err();
         assert_eq!(err, "no bot named calculator");
+    }
+
+    fn user(email: &str, role: Role) -> Caller {
+        Caller { email: email.into(), role }
+    }
+
+    fn as_user(s: &Mutex<Store>, who: &Caller, name: &str, args: Value) -> Result<Value, String> {
+        call(name, args.as_object().unwrap(), who, s)
+    }
+
+    fn id_of(s: &Mutex<Store>, bot: &str) -> String {
+        let bots = go(s, "list_bots", json!({})).unwrap();
+        let found = bots["bots"].as_array().unwrap().iter().find(|b| b["name"] == json!(bot)).unwrap();
+        found["id"].as_str().unwrap().to_string()
+    }
+
+    /// Whether `who` gets in. The bot has no model, so whoever does is told
+    /// that it could not answer; nobody reaches the network.
+    fn let_in(s: &Mutex<Store>, who: &Caller, id: &str) -> bool {
+        let err = as_user(s, who, "ask_bot", json!({ "bot": id, "message": "hi" })).unwrap_err();
+        assert!(err.contains("could not answer") || err == format!("no bot with id {id} is open to you"), "{err}");
+        err.contains("could not answer")
+    }
+
+    #[test]
+    fn a_bot_is_open_only_to_those_its_owner_lets_in() {
+        let s = calculator();
+        let id = id_of(&s, "calculator");
+        let (anna, ben) = (user("anna@example.org", Role::Reader), user("ben@example.org", Role::Admin));
+        let who = || (let_in(&s, &anna, &id), let_in(&s, &ben, &id));
+        let set = |args: Value| {
+            let mut full = json!({ "bot": "calculator" });
+            full.as_object_mut().unwrap().extend(args.as_object().unwrap().clone());
+            go(&s, "set_access", full)
+        };
+        assert_eq!(who(), (false, false));
+        // A list alone opens nothing, and neither does letting visitors in.
+        set(json!({ "people": [" Anna@Example.org "], "anonymous": true })).unwrap();
+        assert_eq!(who(), (false, false));
+        let r = set(json!({ "signed_in": "listed" })).unwrap();
+        assert_eq!(r["access"], json!({ "signed_in": "listed", "people": ["anna@example.org"], "anonymous": true }));
+        assert_eq!(who(), (true, false));
+        set(json!({ "signed_in": "anyone" })).unwrap();
+        assert_eq!(who(), (true, true));
+        set(json!({ "signed_in": "listed", "people": ["ben@example.org"] })).unwrap();
+        assert_eq!(who(), (false, true));
+        // A refused change changes nothing.
+        assert!(set(json!({ "signed_in": "anyone", "people": ["not an address"] })).is_err());
+        assert_eq!(who(), (false, true));
+        set(json!({ "signed_in": "nobody" })).unwrap();
+        assert_eq!(who(), (false, false));
+    }
+
+    #[test]
+    fn sharing_lets_people_ask_and_nothing_else() {
+        let s = calculator();
+        let id = id_of(&s, "calculator");
+        let anna = user("anna@example.org", Role::Admin);
+        go(&s, "set_access", json!({ "bot": "calculator", "signed_in": "listed", "people": ["anna@example.org"] })).unwrap();
+        let seen = as_user(&s, &anna, "list_bots", json!({})).unwrap();
+        assert_eq!(seen["shared_with_you"], json!([{ "id": id, "name": "calculator", "owner": "admin@example.org" }]));
+        assert_eq!(seen["bots"], json!([]));
+        for bot in ["calculator", id.as_str()] {
+            for (tool, args) in [
+                ("get_tool", json!({ "bot": bot, "name": "add" })),
+                ("list_tools", json!({ "bot": bot })),
+                ("test_tool", json!({ "bot": bot, "name": "add", "arguments": { "a": 1, "b": 1 } })),
+                ("set_instructions", json!({ "bot": bot, "instructions": "mine" })),
+                ("set_access", json!({ "bot": bot, "signed_in": "anyone" })),
+                ("delete_bot", json!({ "bot": bot })),
+            ] {
+                // Her own space has no such bot, so at most she sees an empty list.
+                let r = as_user(&s, &anna, tool, args);
+                assert!(r.is_err() || r.as_ref().unwrap() == &json!({ "tools": [] }), "{tool}: {r:?}");
+            }
+        }
+        // The owner sees who asked what, and why it failed; the asker does not.
+        assert!(let_in(&s, &anna, &id));
+        let log = go(&s, "activity", json!({ "bot": "calculator", "limit": 1 })).unwrap()["activity"][0].clone();
+        assert_eq!((&log["caller"], &log["ok"]), (&json!("anna@example.org"), &json!(false)));
+        assert!(log["detail"].as_str().unwrap().contains("no model yet"), "{log}");
+        let hers = as_user(&s, &anna, "activity", json!({})).unwrap();
+        assert!(!hers.to_string().contains("no model yet"), "{hers}");
+        let full = json!({ "answer": "4", "model": "m", "tool_calls": [{ "tool": "add" }], "usage": {} });
+        assert_eq!(for_guest(Ok(full)).unwrap(), json!({ "answer": "4" }));
+    }
+
+    #[test]
+    fn a_bot_made_again_under_its_old_name_is_closed_and_has_a_new_id() {
+        let s = calculator();
+        let old = id_of(&s, "calculator");
+        go(&s, "set_access", json!({ "bot": "calculator", "signed_in": "listed", "people": ["anna@example.org"] })).unwrap();
+        go(&s, "delete_bot", json!({ "bot": "calculator" })).unwrap();
+        go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
+        let bots = go(&s, "list_bots", json!({})).unwrap();
+        assert_eq!(bots["bots"][0]["access"], json!({ "signed_in": "nobody", "people": [], "anonymous": false }));
+        assert_ne!(id_of(&s, "calculator"), old);
+        assert!(!let_in(&s, &user("anna@example.org", Role::Admin), &old));
     }
 }

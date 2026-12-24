@@ -158,6 +158,7 @@ pub(crate) mod tests {
     #[derive(Clone)]
     struct Server {
         app: Router,
+        store: Arc<Mutex<Store>>,
         signer: Arc<Signer>,
     }
 
@@ -175,9 +176,16 @@ pub(crate) mod tests {
 
         fn start_with(vault: Option<crate::keys::Vault>) -> Self {
             let signer = Signer::new();
-            let store = Store::open(":memory:").unwrap().with_vault(vault);
-            let app = app(Arc::new(Mutex::new(store)), signer.auth());
-            Self { app, signer: Arc::new(signer) }
+            let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap().with_vault(vault)));
+            let app = app(store.clone(), signer.auth());
+            Self { app, store, signer: Arc::new(signer) }
+        }
+
+        /// Store a key as the profile page does.
+        fn save_key(&self, email: &str, name: &str, value: &str) -> Result<Value, String> {
+            let args = json!({ "name": name, "value": value });
+            let caller = access::Caller { email: email.into(), role: access::Role::Admin };
+            ops::call("set_key", args.as_object().unwrap(), &caller, &self.store)
         }
 
         async fn send(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> Reply {
@@ -312,14 +320,13 @@ pub(crate) mod tests {
             n
         };
         assert_eq!(names(&reader).await, vec!["activity", "get_tool", "list_bots", "list_keys", "list_tools"]);
-        assert_eq!(names(&admin).await.len(), 15);
+        assert_eq!(names(&admin).await.len(), 14);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),
             ("create_bot", json!({ "name": "sneaky" })),
             ("delete_bot", json!({ "bot": "calculator" })),
             ("define_tool", json!({ "bot": "calculator", "name": "x", "description": "d", "source": "function handler() end" })),
-            ("set_key", json!({ "name": "anthropic", "value": "sk-reader-0123456789-abcd" })),
             ("delete_key", json!({ "name": "anthropic" })),
             ("set_model", json!({ "bot": "calculator", "provider": "anthropic", "model": "test-model" })),
             ("ask_bot", json!({ "bot": "calculator", "message": "hello" })),
@@ -418,18 +425,13 @@ pub(crate) mod tests {
         let admin = srv.signer.token("admin");
         let reader = srv.signer.token_as("admin@example.org", "reader");
         let mut replies = Vec::new();
-        let set = srv.rpc(&admin, "tools/call", json!({ "name": "set_key", "arguments": { "name": "anthropic", "value": SECRET } })).await;
-        assert_ne!(set.body["result"]["isError"], json!(true), "{}", set.raw);
-        assert_eq!(set.body["result"]["structuredContent"]["last4"], json!("wxyz"));
-        replies.push(set.raw);
-        // Failing calls must not echo the value either.
-        for (token, args) in [
-            (&admin, json!({ "name": "Bad Name", "value": SECRET })),
-            (&admin, json!({ "name": "other", "value": SECRET, "extra": SECRET })),
-            (&reader, json!({ "name": "other", "value": SECRET })),
-        ] {
+        let set = srv.save_key("admin@example.org", "anthropic", SECRET).unwrap();
+        assert_eq!(set["last4"], json!("wxyz"));
+        // Keys are added on the profile page only, so no key passes through a chat.
+        for token in [&admin, &reader] {
+            let args = json!({ "name": "other", "value": SECRET });
             let r = srv.rpc(token, "tools/call", json!({ "name": "set_key", "arguments": args })).await;
-            assert!(r.body["result"]["isError"] == json!(true) || !r.body["error"].is_null(), "{}", r.raw);
+            assert!(!r.body["error"].is_null(), "{}", r.raw);
             replies.push(r.raw);
         }
         srv.call(&admin, "create_bot", json!({ "name": "b" })).await.unwrap();
@@ -459,7 +461,7 @@ pub(crate) mod tests {
         let srv = Server::start();
         let alice = srv.signer.token_as("alice@example.org", "admin");
         let bob = srv.signer.token_as("bob@example.org", "admin");
-        srv.call(&alice, "set_key", json!({ "name": "anthropic", "value": "sk-alice-key-0000-aaaa" })).await.unwrap();
+        srv.save_key("alice@example.org", "anthropic", "sk-alice-key-0000-aaaa").unwrap();
         let keys = |t: String| {
             let srv = srv.clone();
             async move { srv.call(&t, "list_keys", json!({})).await.unwrap()["keys"].clone() }
@@ -473,14 +475,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn keys_are_refused_without_a_master_key_or_when_short() {
         let srv = Server::start_with(None);
-        let admin = srv.signer.token("admin");
-        let err = srv.call(&admin, "set_key", json!({ "name": "anthropic", "value": SECRET })).await.unwrap_err();
+        let err = srv.save_key("admin@example.org", "anthropic", SECRET).unwrap_err();
         assert!(err.contains("master key"), "{err}");
         assert!(!err.contains("SECRETVALUE"));
 
         let srv = Server::start();
         let admin = srv.signer.token("admin");
-        assert!(srv.call(&admin, "set_key", json!({ "name": "pin", "value": "x".repeat(19) })).await.is_err());
+        assert!(srv.save_key("admin@example.org", "pin", &"x".repeat(19)).is_err());
         assert!(srv.call(&admin, "list_keys", json!({})).await.unwrap()["keys"].as_array().unwrap().is_empty());
     }
 

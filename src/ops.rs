@@ -1,4 +1,5 @@
-//! What each MCP tool does. Every call gets the caller and its arguments and
+//! What each MCP tool does, and `set_key`, which only the profile page offers:
+//! a key must not pass through a chat. Every call gets the caller and its arguments and
 //! returns a JSON result or an error message for the caller to read. Each
 //! tool's arguments are a struct here; the MCP layer publishes their JSON
 //! Schema from the same structs, so what is advertised is what is parsed.
@@ -108,13 +109,11 @@ pub struct AskBot {
     pub message: String,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SetKey {
-    /// The key's name, e.g. anthropic: lowercase letters, digits and _, starting with a letter (at most 40)
-    pub name: String,
-    /// The key itself, at least 20 characters
-    pub value: String,
+struct SetKey {
+    name: String,
+    value: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -244,7 +243,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                     let tools = store.tools(me, &bot)?;
                     let key = store
                         .key(me, &stored.key)
-                        .map_err(|e| format!("{e}: store your {} API key with set_key as {}", provider.name(), stored.key))?;
+                        .map_err(|e| format!("{e}: add your {} API key as {} on botforge's profile page, in a browser", provider.name(), stored.key))?;
                     (stored, provider, tools, key)
                 };
                 let answer = agent::answer(
@@ -701,7 +700,7 @@ mod tests {
 
         go(&s, "set_model", json!({ "bot": "calculator", "provider": "openai", "model": "test-model" })).unwrap();
         let err = go(&s, "ask_bot", ask.clone()).unwrap_err();
-        assert!(err.contains("set_key as openai"), "{err}");
+        assert!(err.contains("as openai on botforge's profile page"), "{err}");
 
         let other = Caller { email: "other@example.org".into(), role: Role::Admin };
         let err = call("ask_bot", ask.as_object().unwrap(), &other, &s).unwrap_err();

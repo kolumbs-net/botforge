@@ -389,7 +389,7 @@ async fn delete_key(State(web): State<Arc<Web>>, headers: HeaderMap, Form(form):
     change(web, &headers, "delete_key", json!({ "name": form.name }), "/?done=deleted").await
 }
 
-/// Do `op` for the signed-in user, the same operation as over MCP, and show
+/// Do `op` for the signed-in user and show
 /// the page again.
 async fn change(web: Arc<Web>, headers: &HeaderMap, op: &'static str, args: Value, then: &str) -> Response {
     let Some(caller) = web.caller(headers) else {

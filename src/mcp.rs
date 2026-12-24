@@ -22,7 +22,8 @@ bot is a name, instructions and tools; each tool is a Lua script that runs in a 
 with list_bots. To give a bot a tool, write it with define_tool, then try it with test_tool \
 before relying on it. ask_bot lets the bot itself answer: its model reads the message and \
 uses its tools. That needs a model chosen with set_model and the user's API key \
-for that provider, stored with set_key.";
+for that provider. The user adds keys on botforge's profile page, in a browser at this \
+server's address without /mcp. Never ask for a key in the chat.";
 
 struct ToolDef {
     name: &'static str,
@@ -67,9 +68,7 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::SetModel>, false, false),
     def("ask_bot", "Ask a bot something. Its own model answers, following its instructions and using its tools; the result also lists the tools it called and the tokens used. Billed to your API key at the provider.",
         Role::Admin, schema_for_type::<ops::AskBot>, false, false),
-    def("set_key", "Store an API key (e.g. for a model provider) in your space, or replace the one of the same name. It is kept encrypted and can never be read back over MCP; your bots' model calls use it. Lua tools never see it.",
-        Role::Admin, schema_for_type::<ops::SetKey>, false, false),
-    def("list_keys", "Your stored API keys: name, last 4 characters and when it was set. Never the keys themselves.",
+    def("list_keys", "Your stored API keys: name, last 4 characters and when it was set. Never the keys themselves. Keys are added and replaced on botforge's profile page, in a browser.",
         Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
     def("delete_key", "Delete one of your stored API keys. Cannot be undone.",
         Role::Admin, schema_for_type::<ops::KeyRef>, false, true),

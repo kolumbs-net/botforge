@@ -1,6 +1,9 @@
 //! Public chats: a WebSocket per bot, for the site its owner puts it on. Only
 //! bots that accept anonymous visitors have one; any other id looks unknown.
 //!
+//! Its address is `/bot/<id>/ws`: the bot first, then the channel, so that
+//! other channels can stand beside it. The path does not say whose bot it is.
+//!
 //! The page sends `{"text": "..."}` and gets `{"author": "<bot>", "text": "..."}`,
 //! or `{"error": "..."}` for a message it should not have sent. Messages are
 //! answered one after another.
@@ -53,7 +56,7 @@ struct Chats {
 pub fn app(store: Arc<Mutex<Store>>) -> Router {
     let chats =
         Chats { store, open: Arc::new(Semaphore::new(MAX_OPEN)), answering: Arc::new(Semaphore::new(MAX_ANSWERING)) };
-    Router::new().route("/chat/{id}", get(connect)).with_state(chats)
+    Router::new().route("/bot/{id}/ws", get(connect)).with_state(chats)
 }
 
 #[derive(Deserialize)]
@@ -252,8 +255,8 @@ mod tests {
         }
 
         /// Connect; the socket and the cookie that came with it, or the status.
-        async fn visit(&self, path: &str, cookie: Option<&str>) -> Result<(Client, Option<String>), u16> {
-            let mut request = format!("{}/chat/{path}", self.address).into_client_request().unwrap();
+        async fn visit(&self, id: &str, query: &str, cookie: Option<&str>) -> Result<(Client, Option<String>), u16> {
+            let mut request = format!("{}/bot/{id}/ws{query}", self.address).into_client_request().unwrap();
             if let Some(c) = cookie {
                 request.headers_mut().insert("cookie", c.parse().unwrap());
             }
@@ -287,11 +290,11 @@ mod tests {
     async fn only_a_bot_open_to_visitors_has_a_chat() {
         let site = Site::start().await;
         site.owner("set_access", json!({ "bot": "host", "signed_in": "anyone" }));
-        assert_eq!(site.visit(&site.id, None).await.err(), Some(404));
-        assert_eq!(site.visit("b-0000000000000000", None).await.err(), Some(404));
+        assert_eq!(site.visit(&site.id, "", None).await.err(), Some(404));
+        assert_eq!(site.visit("b-0000000000000000", "", None).await.err(), Some(404));
         site.open(true);
-        assert_eq!(site.visit("host", None).await.err(), Some(404));
-        let (mut client, _) = site.visit(&site.id, None).await.unwrap();
+        assert_eq!(site.visit("host", "", None).await.err(), Some(404));
+        let (mut client, _) = site.visit(&site.id, "", None).await.unwrap();
         // Closing the bot ends the chats that are open.
         site.open(false);
         say(&mut client, r#"{"text":"hi"}"#).await;
@@ -303,7 +306,7 @@ mod tests {
         let site = Site::start().await;
         site.open(true);
         site.owner("set_greeting", json!({ "bot": "host", "greeting": "Welcome!" }));
-        let (mut client, _) = site.visit(&site.id, None).await.unwrap();
+        let (mut client, _) = site.visit(&site.id, "", None).await.unwrap();
         assert_eq!(hear(&mut client).await, Some(json!({ "author": "host", "text": "Welcome!" })));
         say(&mut client, "nonsense").await;
         assert!(hear(&mut client).await.unwrap()["error"].is_string());
@@ -320,23 +323,23 @@ mod tests {
         site.open(true);
         site.owner("set_greeting", json!({ "bot": "host", "greeting": "Welcome!" }));
         let bot = ops::public_bot(&site.store, &site.id).unwrap();
-        let (_, set) = site.visit(&site.id, None).await.unwrap();
+        let (_, set) = site.visit(&site.id, "", None).await.unwrap();
         let cookie = set.unwrap().split(';').next().unwrap().to_string();
         let made = cookie.split_once('=').unwrap().1.to_string();
         assert!(valid_session(&made));
         // Known visitors get no second cookie, and no greeting once they talked.
-        for (session, path, sent) in [
-            (made.as_str(), site.id.clone(), Some(cookie.as_str())),
-            (SESSION, format!("{}?session={SESSION}", site.id), None),
+        for (session, query, sent) in [
+            (made.as_str(), String::new(), Some(cookie.as_str())),
+            (SESSION, format!("?session={SESSION}"), None),
         ] {
             assert!(bot.greeting(&site.store, session).is_some());
             site.store.lock().unwrap().remember(bot.talk(session), "hi", "hello").unwrap();
-            let (mut client, set) = site.visit(&path, sent).await.unwrap();
+            let (mut client, set) = site.visit(&site.id, &query, sent).await.unwrap();
             assert_eq!(set, None);
             say(&mut client, r#"{"text":"hi"}"#).await;
             assert_eq!(hear(&mut client).await.unwrap()["text"], json!(SORRY));
         }
         // An id that could be guessed is refused.
-        assert_eq!(site.visit(&format!("{}?session=anna", site.id), None).await.err(), Some(400));
+        assert_eq!(site.visit(&site.id, "?session=anna", None).await.err(), Some(400));
     }
 }

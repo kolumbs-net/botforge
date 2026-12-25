@@ -383,13 +383,19 @@ impl PublicBot {
 
     /// Answer a visitor. Why it failed is only in the owner's activity log.
     pub fn answer(&self, store: &Mutex<Store>, session: &str, message: &str) -> Option<String> {
-        let visitor = Caller { email: VISITOR.into(), role: Role::Reader };
-        let talk = Some(self.talk(session));
-        let outcome = logged_for(store, &self.owner, &visitor, "chat", Some(&self.name), || {
-            ask(store, &self.owner, &self.name, talk, message, &visitor, Provider::call)
-        });
-        outcome.ok()?["answer"].as_str().filter(|a| !a.trim().is_empty()).map(str::to_string)
+        answer_guest(store, self.talk(session), VISITOR, "chat", message)
     }
+}
+
+/// Answer someone who is not signed in here, whom the log and the bot's tools
+/// call `guest`; `op` is the way they came. `None` if there is no answer: the
+/// reason is only in the owner's activity log.
+pub fn answer_guest(store: &Mutex<Store>, talk: Conversation, guest: &str, op: &str, message: &str) -> Option<String> {
+    let caller = Caller { email: guest.into(), role: Role::Reader };
+    let outcome = logged_for(store, talk.owner, &caller, op, Some(talk.bot), || {
+        ask(store, talk.owner, talk.bot, Some(talk), message, &caller, Provider::call)
+    });
+    outcome.ok()?["answer"].as_str().filter(|a| !a.trim().is_empty()).map(str::to_string)
 }
 
 /// Let a bot answer, in the conversation `talk` if there is one. Its
@@ -490,7 +496,7 @@ pub fn valid_conversation(s: &str) -> bool {
 }
 
 /// Run a change and write it to the activity log, whether it worked or not.
-fn logged(
+pub fn logged(
     store: &Mutex<Store>,
     caller: &Caller,
     op: &str,
@@ -521,11 +527,11 @@ fn logged_for(
     outcome.map(|(v, _)| v)
 }
 
-fn parse<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, String> {
+pub fn parse<T: DeserializeOwned>(args: &Map<String, Value>) -> Result<T, String> {
     serde_json::from_value(Value::Object(args.clone())).map_err(|e| format!("invalid arguments: {e}"))
 }
 
-fn checked(field: &str, name: String) -> Result<String, String> {
+pub fn checked(field: &str, name: String) -> Result<String, String> {
     if valid_name(&name) {
         Ok(name)
     } else {

@@ -67,6 +67,8 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::TestTool>, false, false),
     def("set_model", "Choose what a bot thinks with: a provider, one of its models, and which of your stored keys to use.",
         Role::Admin, schema_for_type::<ops::SetModel>, false, false),
+    def("set_memory", "Set how many earlier messages of a conversation a bot sees with each new one (10 unless changed). More lets it follow longer talks, and makes every answer cost more.",
+        Role::Admin, schema_for_type::<ops::SetMemory>, false, false),
     def("set_access", "Choose who may use a bot besides you: other signed-in users, anonymous visitors, or nobody (as every bot starts). What you leave out stays as it is. Others can only ask the bot, by its id: they never get its instructions, tools or settings, though a bot may repeat its instructions when asked, so keep secrets out of them. Their questions are billed to your API key and show in your activity log.",
         Role::Admin, schema_for_type::<ops::SetAccess>, false, false),
     // Readers may ask bots shared with them; ops refuses them their own.

@@ -85,7 +85,9 @@ const MIGRATIONS: &[&str] = &[
     // 4: conversations, so a bot remembers what was said before. `talker` is
     // the email of who the bot talks with: a conversation is theirs alone,
     // whatever name another person gives to one of their own.
-    "CREATE TABLE messages (
+    // `remembers` is how many earlier messages a bot sees.
+    "ALTER TABLE bots ADD COLUMN remembers INTEGER NOT NULL DEFAULT 10;
+     CREATE TABLE messages (
        id           INTEGER PRIMARY KEY,
        owner        TEXT NOT NULL,
        bot          TEXT NOT NULL,
@@ -168,6 +170,8 @@ pub struct Bot {
     pub model: String,
     pub key: String,
     pub tools: Vec<String>,
+    /// How many earlier messages of a conversation it sees.
+    pub remembers: u32,
     pub access: Access,
     pub created_at: String,
     pub updated_at: String,
@@ -216,7 +220,7 @@ fn db_err(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous";
+const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous, remembers";
 
 fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -234,6 +238,7 @@ fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
             people: Vec::new(),
             anonymous: r.get(9)?,
         },
+        remembers: r.get(10)?,
     })
 }
 
@@ -399,6 +404,17 @@ impl Store {
             .execute(
                 "UPDATE bots SET instructions = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
                 params![owner, name, instructions, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
+    pub fn set_memory(&self, owner: &str, name: &str, messages: u32) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE bots SET remembers = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, messages, now()],
             )
             .map_err(db_err)?;
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }

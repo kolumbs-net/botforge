@@ -15,13 +15,16 @@ use crate::access::{Caller, Role};
 use crate::agent;
 use crate::lua;
 use crate::provider::Provider;
-use crate::store::{SignedIn, Store, Tool};
+use crate::store::{Conversation, Said, SignedIn, Store, Tool};
 
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_KEY: usize = 4096;
 const MAX_MESSAGE: usize = 100_000;
 const MAX_PEOPLE: usize = 200;
+/// How much of a conversation the bot sees besides the new message. Even,
+/// because messages are kept in pairs.
+const REMEMBERED: u32 = 10;
 /// Real API keys are long; a short value is a mistake, and its last 4
 /// characters would give most of it away.
 const MIN_KEY_CHARS: usize = 20;
@@ -122,8 +125,12 @@ pub struct SetAccess {
 pub struct AskBot {
     /// Your bot's name, or the id (b-...) of a bot that is open to you
     pub bot: String,
-    /// What to ask or tell the bot. Each message stands alone: the bot does not remember earlier ones.
+    /// What to ask or tell the bot
     pub message: String,
+    /// A name you choose for the conversation (letters, digits, - and _, at most 64): the bot then sees its last 10
+    /// messages. Without one the message stands alone and is not remembered.
+    #[serde(default)]
+    pub conversation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -260,6 +267,9 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             if a.message.trim().is_empty() || a.message.len() > MAX_MESSAGE {
                 return Err(format!("message must be 1 to {MAX_MESSAGE} bytes"));
             }
+            if !a.conversation.as_deref().is_none_or(valid_conversation) {
+                return Err("conversation must be 1 to 64 letters, digits, - or _".into());
+            }
             // An id has a hyphen and a name cannot, so the two never mix.
             let (owner, bot) = if a.bot.starts_with("b-") {
                 lock().bot_open_to(me, &a.bot)?
@@ -270,7 +280,9 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 return Err("forbidden: your role may only ask bots that others share with you".into());
             }
             // It is the owner's bot, key and activity log, whoever asks.
-            let outcome = logged_for(store, &owner, caller, name, Some(&bot), || ask(store, &owner, &bot, &a.message, caller));
+            let talk = a.conversation.as_deref().map(|name| Conversation { owner: &owner, bot: &bot, talker: me, name });
+            let outcome =
+                logged_for(store, &owner, caller, name, Some(&bot), || ask(store, &owner, &bot, talk, &a.message, caller));
             if owner == me { outcome } else { for_guest(outcome) }
         }
         "set_key" => {
@@ -306,12 +318,19 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
     }
 }
 
-/// Let a bot answer. Its instructions, tools and key are its owner's; its
-/// tools learn who is asking.
-fn ask(store: &Mutex<Store>, owner: &str, bot: &str, message: &str, caller: &Caller) -> Result<(Value, String), String> {
+/// Let a bot answer, in the conversation `talk` if there is one. Its
+/// instructions, tools and key are its owner's; its tools learn who is asking.
+fn ask(
+    store: &Mutex<Store>,
+    owner: &str,
+    bot: &str,
+    talk: Option<Conversation>,
+    message: &str,
+    caller: &Caller,
+) -> Result<(Value, String), String> {
     let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
     // Everything is read first; the lock is not held while the bot thinks.
-    let (stored, provider, tools, key) = {
+    let (stored, provider, tools, key, mut said) = {
         let store = lock();
         let stored = store.bot(owner, bot)?;
         let provider = Provider::from_name(&stored.provider)
@@ -320,20 +339,26 @@ fn ask(store: &Mutex<Store>, owner: &str, bot: &str, message: &str, caller: &Cal
         let key = store
             .key(owner, &stored.key)
             .map_err(|e| format!("{e}: add your {} API key as {} on botforge's profile page, in a browser", provider.name(), stored.key))?;
-        (stored, provider, tools, key)
+        let said = talk.map_or(Ok(Vec::new()), |t| store.said(t, REMEMBERED))?;
+        (stored, provider, tools, key, said)
     };
+    said.push(Said { by_bot: false, text: message.into() });
     let answer = agent::answer(
         provider,
         &stored.model,
         &stored.instructions,
         &tools,
-        message,
+        &said,
         |body| provider.call(&key, body),
         |tool, arguments| {
             let stored = lock().tool(owner, bot, tool)?;
             run_tool(&stored, arguments, caller).map(|o| o.result)
         },
     )?;
+    // Providers refuse an empty message, so an empty answer is not kept.
+    if let Some(talk) = talk.filter(|_| !answer.answer.trim().is_empty()) {
+        lock().remember(talk, message, &answer.answer)?;
+    }
     let used: Vec<&str> = answer.tool_calls.iter().map(|c| c.tool.as_str()).collect();
     let detail = format!("{message:?} → {:?} (tools: {})", answer.answer, used.join(", "));
     Ok((serde_json::to_value(answer).map_err(|e| e.to_string())?, detail))
@@ -378,6 +403,10 @@ fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outc
 fn valid_model(s: &str) -> bool {
     (1..=200).contains(&s.len())
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':' | '@'))
+}
+
+fn valid_conversation(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 /// Run a change and write it to the activity log, whether it worked or not.

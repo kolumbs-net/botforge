@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::provider::Provider;
-use crate::store::Tool;
+use crate::store::{Said, Tool};
 
 #[derive(Debug, Serialize)]
 pub struct Answer {
@@ -35,7 +35,8 @@ pub struct Usage {
     pub output_tokens: u64,
 }
 
-/// Answer `message` as the bot. `send` makes one model call, given the request
+/// Answer as the bot the last message of `said`, the conversation so far.
+/// `send` makes one model call, given the request
 /// body; `run_tool` runs one of the bot's tools. The loop has no limit of its
 /// own on calls, time or cost: the owner sets a spending limit on the API key.
 pub fn answer(
@@ -43,11 +44,11 @@ pub fn answer(
     model: &str,
     instructions: &str,
     tools: &[Tool],
-    message: &str,
+    said: &[Said],
     send: impl Fn(&Value) -> Result<Value, String>,
     run_tool: impl Fn(&str, &Value) -> Result<Value, String>,
 ) -> Result<Answer, String> {
-    let mut history = provider.opening(instructions, message);
+    let mut history = provider.opening(instructions, said);
     let mut tool_calls = Vec::new();
     let mut usage = Usage::default();
     loop {
@@ -89,6 +90,10 @@ mod tests {
     use serde_json::json;
     use std::cell::RefCell;
 
+    fn said(by_bot: bool, text: &str) -> Said {
+        Said { by_bot, text: text.into() }
+    }
+
     fn add_tool() -> Tool {
         Tool {
             bot: "calculator".into(),
@@ -113,7 +118,7 @@ mod tests {
             seen.push(body.clone());
             Ok(replies[seen.len() - 1].clone())
         };
-        let answer = answer(provider, "test-model", "Does sums.", &[add_tool()], "2 + 2?", send, run_tool).unwrap();
+        let answer = answer(provider, "test-model", "Does sums.", &[add_tool()], &[said(false, "2 + 2?")], send, run_tool).unwrap();
         (answer, requests.into_inner())
     }
 
@@ -234,6 +239,22 @@ mod tests {
                 { "role": "tool", "tool_call_id": "call_1", "content": "4" }
             ])
         );
+    }
+
+    #[test]
+    fn earlier_messages_come_before_the_new_one() {
+        let so_far = [said(false, "I am Anna."), said(true, "Hello Anna."), said(false, "Who am I?")];
+        let talk = json!([
+            { "role": "user", "content": "I am Anna." },
+            { "role": "assistant", "content": "Hello Anna." },
+            { "role": "user", "content": "Who am I?" }
+        ]);
+        let opening = |p: Provider| p.opening("Be kind.", &so_far);
+        assert_eq!(json!(opening(Provider::Anthropic)), talk);
+        assert_eq!(json!(opening(Provider::OpenAi)), talk);
+        let chat = opening(Provider::Mistral);
+        assert_eq!(chat[0], json!({ "role": "system", "content": "Be kind." }));
+        assert_eq!(json!(chat[1..]), talk);
     }
 
     #[test]

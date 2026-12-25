@@ -82,7 +82,38 @@ const MIGRATIONS: &[&str] = &[
        FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
      );
      CREATE INDEX bot_people_email ON bot_people(email)",
+    // 4: conversations, so a bot remembers what was said before. `talker` is
+    // the email of who the bot talks with: a conversation is theirs alone,
+    // whatever name another person gives to one of their own.
+    "CREATE TABLE messages (
+       id           INTEGER PRIMARY KEY,
+       owner        TEXT NOT NULL,
+       bot          TEXT NOT NULL,
+       talker       TEXT NOT NULL,
+       conversation TEXT NOT NULL,
+       by_bot       INTEGER NOT NULL,
+       text         TEXT NOT NULL,
+       ts           TEXT NOT NULL,
+       FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
+     );
+     CREATE INDEX messages_conversation ON messages(owner, bot, talker, conversation, id)",
 ];
+
+/// One conversation: between a bot and one person, who may have several.
+#[derive(Clone, Copy)]
+pub struct Conversation<'a> {
+    pub owner: &'a str,
+    pub bot: &'a str,
+    pub talker: &'a str,
+    pub name: &'a str,
+}
+
+/// One message of a conversation.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Said {
+    pub by_bot: bool,
+    pub text: String,
+}
 
 /// Which signed-in users, besides the owner, may use a bot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -466,6 +497,37 @@ impl Store {
         Ok(Access { people, ..self.bot(owner, name)?.access })
     }
 
+    /// The last `limit` messages of a conversation, oldest first.
+    pub fn said(&self, c: Conversation, limit: u32) -> Result<Vec<Said>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT by_bot, text FROM messages
+                 WHERE owner = ?1 AND bot = ?2 AND talker = ?3 AND conversation = ?4 ORDER BY id DESC LIMIT ?5",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![c.owner, c.bot, c.talker, c.name, limit], |r| Ok(Said { by_bot: r.get(0)?, text: r.get(1)? }))
+            .map_err(db_err)?;
+        let mut said = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+        said.reverse();
+        Ok(said)
+    }
+
+    /// Add a message and the bot's answer to it. They are kept together, so a
+    /// conversation always alternates, starting with the person.
+    pub fn remember(&self, c: Conversation, message: &str, answer: &str) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for (by_bot, text) in [(false, message), (true, answer)] {
+            tx.execute(
+                "INSERT INTO messages (owner, bot, talker, conversation, by_bot, text, ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![c.owner, c.bot, c.talker, c.name, by_bot, text, now()],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
     /// The owner and name of the bot with this id, if the signed-in user
     /// `email` may use it. A bot that is closed to them looks like none.
     pub fn bot_open_to(&self, email: &str, id: &str) -> Result<(String, String), String> {
@@ -758,5 +820,24 @@ mod tests {
         assert_eq!((bot.provider.as_str(), bot.model.as_str(), bot.key.as_str()), ("openai", "test-model", "work"));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_conversation_is_one_persons_and_goes_with_its_bot() {
+        let store = Store::open(":memory:").unwrap();
+        store.create_bot("me@example.org", "helper", "").unwrap();
+        let talk = |talker, name| Conversation { owner: "me@example.org", bot: "helper", talker, name };
+        let texts = |c, limit| store.said(c, limit).unwrap().into_iter().map(|s| s.text).collect::<Vec<_>>();
+        let anna = talk("anna@example.org", "trip");
+        store.remember(anna, "I am Anna.", "Hello Anna.").unwrap();
+        store.remember(anna, "Who am I?", "Anna.").unwrap();
+        assert_eq!(texts(anna, 10), ["I am Anna.", "Hello Anna.", "Who am I?", "Anna."]);
+        assert_eq!(texts(anna, 2), ["Who am I?", "Anna."]);
+        // Neither another person nor another conversation sees them.
+        assert!(texts(talk("ben@example.org", "trip"), 10).is_empty());
+        assert!(texts(talk("anna@example.org", "work"), 10).is_empty());
+        store.delete_bot("me@example.org", "helper").unwrap();
+        store.create_bot("me@example.org", "helper", "").unwrap();
+        assert!(texts(anna, 10).is_empty());
     }
 }

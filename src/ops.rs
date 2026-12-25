@@ -15,13 +15,15 @@ use crate::access::{Caller, Role};
 use crate::agent;
 use crate::lua;
 use crate::provider::Provider;
-use crate::store::{SignedIn, Store, Tool};
+use crate::store::{Conversation, Said, SignedIn, Store, Tool};
 
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_KEY: usize = 4096;
 const MAX_MESSAGE: usize = 100_000;
 const MAX_PEOPLE: usize = 200;
+/// The most earlier messages a bot can be set to see.
+const MAX_REMEMBERED: u32 = 200;
 /// Real API keys are long; a short value is a mistake, and its last 4
 /// characters would give most of it away.
 const MIN_KEY_CHARS: usize = 20;
@@ -104,6 +106,15 @@ pub struct SetModel {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SetMemory {
+    pub bot: String,
+    /// How many earlier messages, its own answers included, the bot sees with each new one: 0 to 200. 0 means it
+    /// remembers nothing
+    pub messages: u32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetAccess {
     pub bot: String,
     /// Which other signed-in users may use the bot: nobody, only the listed people, or anyone who can sign in here
@@ -122,8 +133,12 @@ pub struct SetAccess {
 pub struct AskBot {
     /// Your bot's name, or the id (b-...) of a bot that is open to you
     pub bot: String,
-    /// What to ask or tell the bot. Each message stands alone: the bot does not remember earlier ones.
+    /// What to ask or tell the bot
     pub message: String,
+    /// A name you choose for the conversation (letters, digits, - and _, at most 64): the bot then sees its last
+    /// messages, as many as set with set_memory. Without one the message stands alone and is not remembered.
+    #[serde(default)]
+    pub conversation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -245,6 +260,17 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 Ok((json!({ "updated": bot, "provider": provider, "model": a.model, "key": key }), detail))
             })
         }
+        "set_memory" => {
+            let a: SetMemory = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            logged(store, caller, name, Some(&bot), || {
+                if a.messages > MAX_REMEMBERED {
+                    return Err(format!("a bot can see at most {MAX_REMEMBERED} earlier messages"));
+                }
+                lock().set_memory(me, &bot, a.messages)?;
+                Ok((json!({ "updated": bot, "remembers": a.messages }), format!("{} messages", a.messages)))
+            })
+        }
         "set_access" => {
             let a: SetAccess = parse(args)?;
             let bot = checked("bot", a.bot)?;
@@ -260,6 +286,9 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             if a.message.trim().is_empty() || a.message.len() > MAX_MESSAGE {
                 return Err(format!("message must be 1 to {MAX_MESSAGE} bytes"));
             }
+            if !a.conversation.as_deref().is_none_or(valid_conversation) {
+                return Err("conversation must be 1 to 64 letters, digits, - or _".into());
+            }
             // An id has a hyphen and a name cannot, so the two never mix.
             let (owner, bot) = if a.bot.starts_with("b-") {
                 lock().bot_open_to(me, &a.bot)?
@@ -270,7 +299,9 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 return Err("forbidden: your role may only ask bots that others share with you".into());
             }
             // It is the owner's bot, key and activity log, whoever asks.
-            let outcome = logged_for(store, &owner, caller, name, Some(&bot), || ask(store, &owner, &bot, &a.message, caller));
+            let talk = a.conversation.as_deref().map(|name| Conversation { owner: &owner, bot: &bot, talker: me, name });
+            let outcome =
+                logged_for(store, &owner, caller, name, Some(&bot), || ask(store, &owner, &bot, talk, &a.message, caller, Provider::call));
             if owner == me { outcome } else { for_guest(outcome) }
         }
         "set_key" => {
@@ -306,12 +337,21 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
     }
 }
 
-/// Let a bot answer. Its instructions, tools and key are its owner's; its
-/// tools learn who is asking.
-fn ask(store: &Mutex<Store>, owner: &str, bot: &str, message: &str, caller: &Caller) -> Result<(Value, String), String> {
+/// Let a bot answer, in the conversation `talk` if there is one. Its
+/// instructions, tools and key are its owner's; its tools learn who is asking.
+/// `send` makes one model call.
+fn ask(
+    store: &Mutex<Store>,
+    owner: &str,
+    bot: &str,
+    talk: Option<Conversation>,
+    message: &str,
+    caller: &Caller,
+    send: impl Fn(Provider, &str, &Value) -> Result<Value, String>,
+) -> Result<(Value, String), String> {
     let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
     // Everything is read first; the lock is not held while the bot thinks.
-    let (stored, provider, tools, key) = {
+    let (stored, provider, tools, key, mut said) = {
         let store = lock();
         let stored = store.bot(owner, bot)?;
         let provider = Provider::from_name(&stored.provider)
@@ -320,20 +360,30 @@ fn ask(store: &Mutex<Store>, owner: &str, bot: &str, message: &str, caller: &Cal
         let key = store
             .key(owner, &stored.key)
             .map_err(|e| format!("{e}: add your {} API key as {} on botforge's profile page, in a browser", provider.name(), stored.key))?;
-        (stored, provider, tools, key)
+        let mut said = talk.map_or(Ok(Vec::new()), |t| store.said(t, stored.remembers))?;
+        // An odd number cuts a pair in half, and providers want the person first.
+        if said.first().is_some_and(|s| s.by_bot) {
+            said.remove(0);
+        }
+        (stored, provider, tools, key, said)
     };
+    said.push(Said { by_bot: false, text: message.into() });
     let answer = agent::answer(
         provider,
         &stored.model,
         &stored.instructions,
         &tools,
-        message,
-        |body| provider.call(&key, body),
+        &said,
+        |body| send(provider, &key, body),
         |tool, arguments| {
             let stored = lock().tool(owner, bot, tool)?;
             run_tool(&stored, arguments, caller).map(|o| o.result)
         },
     )?;
+    // Providers refuse an empty message, so an empty answer is not kept.
+    if let Some(talk) = talk.filter(|_| !answer.answer.trim().is_empty()) {
+        lock().remember(talk, message, &answer.answer)?;
+    }
     let used: Vec<&str> = answer.tool_calls.iter().map(|c| c.tool.as_str()).collect();
     let detail = format!("{message:?} → {:?} (tools: {})", answer.answer, used.join(", "));
     Ok((serde_json::to_value(answer).map_err(|e| e.to_string())?, detail))
@@ -378,6 +428,10 @@ fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outc
 fn valid_model(s: &str) -> bool {
     (1..=200).contains(&s.len())
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':' | '@'))
+}
+
+fn valid_conversation(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
 /// Run a change and write it to the activity log, whether it worked or not.
@@ -884,5 +938,40 @@ mod tests {
         assert_eq!(bots["bots"][0]["access"], json!({ "signed_in": "nobody", "people": [], "anonymous": false }));
         assert_ne!(id_of(&s, "calculator"), old);
         assert!(!let_in(&s, &user("anna@example.org", Role::Admin), &old));
+    }
+
+    #[test]
+    fn a_bot_sees_as_much_of_the_conversation_as_its_owner_set() {
+        let s = Mutex::new(Store::open(":memory:").unwrap().with_vault(crate::keys::Vault::from_hex(&"11".repeat(32)).ok()));
+        go(&s, "create_bot", json!({ "name": "helper" })).unwrap();
+        go(&s, "set_key", json!({ "name": "anthropic", "value": "sk-test-0123456789-0123456789" })).unwrap();
+        go(&s, "set_model", json!({ "bot": "helper", "provider": "anthropic", "model": "m" })).unwrap();
+        let me = user("admin@example.org", Role::Admin);
+        // The messages the model gets with `message`; it answers "re: <message>".
+        let seen = |message: &str| {
+            let sent = std::cell::RefCell::new(Vec::new());
+            let send = |_: Provider, _: &str, body: &Value| {
+                for m in body["messages"].as_array().unwrap() {
+                    sent.borrow_mut().push(m["content"].as_str().unwrap().to_string());
+                }
+                Ok(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": format!("re: {message}") }] }))
+            };
+            let talk = Conversation { owner: &me.email, bot: "helper", talker: &me.email, name: "t" };
+            ask(&s, &me.email, "helper", Some(talk), message, &me, send).unwrap();
+            sent.into_inner()
+        };
+        let set = |n: u32| go(&s, "set_memory", json!({ "bot": "helper", "messages": n }));
+        assert_eq!(seen("a"), ["a"]);
+        assert_eq!(seen("b"), ["a", "re: a", "b"]);
+        set(2).unwrap();
+        assert_eq!(seen("c"), ["b", "re: b", "c"]);
+        // Half a pair is left out.
+        set(3).unwrap();
+        assert_eq!(seen("d"), ["c", "re: c", "d"]);
+        set(0).unwrap();
+        assert_eq!(seen("e"), ["e"]);
+        set(200).unwrap();
+        assert_eq!(seen("f").len(), 11);
+        assert!(set(201).is_err());
     }
 }

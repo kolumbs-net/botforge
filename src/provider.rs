@@ -9,7 +9,7 @@ use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::store::Tool;
+use crate::store::{Said, Tool};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -87,14 +87,17 @@ impl Provider {
             .find(|p| p.name() == name)
     }
 
-    /// The conversation's first entries.
-    pub fn opening(self, instructions: &str, message: &str) -> Vec<Value> {
+    /// The conversation's first entries: what was said so far.
+    pub fn opening(self, instructions: &str, said: &[Said]) -> Vec<Value> {
         let mut history = Vec::new();
         // The other two formats carry the instructions outside the conversation.
         if self.spec().0 == Wire::Chat && !instructions.trim().is_empty() {
             history.push(json!({ "role": "system", "content": instructions }));
         }
-        history.push(json!({ "role": "user", "content": message }));
+        for said in said {
+            let role = if said.by_bot { "assistant" } else { "user" };
+            history.push(json!({ "role": role, "content": said.text }));
+        }
         history
     }
 

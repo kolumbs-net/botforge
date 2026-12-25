@@ -320,7 +320,7 @@ pub(crate) mod tests {
             n
         };
         assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tools"]);
-        assert_eq!(names(&admin).await.len(), 15);
+        assert_eq!(names(&admin).await.len(), 16);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),
@@ -328,6 +328,7 @@ pub(crate) mod tests {
             ("delete_bot", json!({ "bot": "calculator" })),
             ("define_tool", json!({ "bot": "calculator", "name": "x", "description": "d", "source": "function handler() end" })),
             ("delete_key", json!({ "name": "anthropic" })),
+            ("set_memory", json!({ "bot": "calculator", "messages": 4 })),
             ("set_access", json!({ "bot": "calculator", "signed_in": "anyone" })),
             ("set_model", json!({ "bot": "calculator", "provider": "anthropic", "model": "test-model" })),
             ("ask_bot", json!({ "bot": "calculator", "message": "hello" })),

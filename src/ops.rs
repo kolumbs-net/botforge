@@ -375,16 +375,22 @@ impl PublicBot {
 
     /// What the bot says first, if this session is new and there is a greeting.
     pub fn greeting(&self, store: &Mutex<Store>, session: &str) -> Option<String> {
-        let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        let new = store.said(self.talk(session), 1).is_ok_and(|said| said.is_empty());
-        let greeting = store.bot(&self.owner, &self.name).ok()?.greeting;
-        (new && !greeting.trim().is_empty()).then_some(greeting)
+        greeting(store, self.talk(session))
     }
 
     /// Answer a visitor. Why it failed is only in the owner's activity log.
     pub fn answer(&self, store: &Mutex<Store>, session: &str, message: &str) -> Option<String> {
         answer_guest(store, self.talk(session), VISITOR, "", "chat", message)
     }
+}
+
+/// What the bot says first, if nothing has been said in this conversation and
+/// there is a greeting.
+pub fn greeting(store: &Mutex<Store>, talk: Conversation) -> Option<String> {
+    let store = store.lock().unwrap_or_else(|e| e.into_inner());
+    let new = store.said(talk, 1).is_ok_and(|said| said.is_empty());
+    let greeting = store.bot(talk.owner, talk.bot).ok()?.greeting;
+    (new && !greeting.trim().is_empty()).then_some(greeting)
 }
 
 /// Answer someone who is not signed in here, whom the log and the bot's tools

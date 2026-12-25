@@ -55,7 +55,7 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::CreateBot>, false, false),
     def("set_instructions", "Replace a bot's instructions.",
         Role::Admin, schema_for_type::<ops::SetInstructions>, false, false),
-    def("set_greeting", "Set what a bot says first when a visitor of a site opens a new chat with it. An empty greeting means the bot waits for the visitor.",
+    def("set_greeting", "Set what a bot says first to someone new: when a visitor of a site opens a chat, and on WhatsApp before its first answer to a person, as a message of its own. It is sent word for word, so it suits a privacy note. An empty greeting means the bot says nothing first.",
         Role::Admin, schema_for_type::<ops::SetGreeting>, false, false),
     def("delete_bot", "Delete a bot and all its tools. Cannot be undone.",
         Role::Admin, schema_for_type::<ops::BotRef>, false, true),

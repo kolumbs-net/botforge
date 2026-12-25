@@ -531,26 +531,35 @@ impl Webhook {
                 Some(text) => {
                     let bot = line.bot.as_deref().unwrap_or_default();
                     let talk = Conversation { owner: &line.owner, bot, talker: TALKER, name: message.person() };
+                    // It may be a privacy note: without it, nothing goes to the model.
+                    if let Some(greeting) = ops::greeting(&self.store, talk) {
+                        self.send(line, &keys, message, &greeting)?;
+                    }
                     ops::answer_guest(&self.store, talk, &guest, &message.about(), "whatsapp", text).unwrap_or_else(|| SORRY.into())
                 }
                 None => TEXT_ONLY.into(),
             };
-            for part in parts(&answer) {
-                let mut body = json!({
-                    "messaging_product": "whatsapp", "recipient_type": "individual",
-                    "type": "text", "text": { "body": part }
-                });
-                match &message.phone {
-                    Some(phone) => body["to"] = json!(phone),
-                    None => body["recipient"] = json!(message.user_id),
-                }
-                self.meta.call(&path, &keys, Some(body))?;
-            }
-            Ok(())
+            self.send(line, &keys, message, &answer)
         });
         if let Err(e) = outcome {
             self.log(line, &guest, &format!("an answer was not sent: {e}"));
         }
+    }
+
+    /// Send a text to whoever wrote `message`.
+    fn send(&self, line: &Line, keys: &Keys, message: &Incoming, text: &str) -> Result<(), String> {
+        for part in parts(text) {
+            let mut body = json!({
+                "messaging_product": "whatsapp", "recipient_type": "individual",
+                "type": "text", "text": { "body": part }
+            });
+            match &message.phone {
+                Some(phone) => body["to"] = json!(phone),
+                None => body["recipient"] = json!(message.user_id),
+            }
+            self.meta.call(&format!("{}/messages", line.number_id), keys, Some(body))?;
+        }
+        Ok(())
     }
 }
 
@@ -786,6 +795,20 @@ mod tests {
         let photo = json!({ "id": "m2", "from": ANNA, "timestamp": chrono::Utc::now().timestamp().to_string(), "type": "image" });
         world.post("host", SECRET, photo).await;
         assert_eq!(world.answers(2).await[1]["text"]["body"], json!(TEXT_ONLY));
+    }
+
+    #[tokio::test]
+    async fn someone_new_gets_the_greeting_before_the_first_answer() {
+        let world = World::connected(&[ANNA]).await;
+        world.ops("set_greeting", json!({ "bot": "host", "greeting": "This chat is saved." }));
+        world.post("host", SECRET, text("m1", json!({ "from": ANNA }), "hi")).await;
+        let bodies = |answers: Vec<Value>| answers.iter().map(|a| a["text"]["body"].clone()).collect::<Vec<_>>();
+        assert_eq!(bodies(world.answers(2).await), [json!("This chat is saved."), json!(SORRY)]);
+        // Once they have talked, they get only the answer.
+        let talk = Conversation { owner: "owner@example.org", bot: "host", talker: TALKER, name: ANNA };
+        world.store.lock().unwrap().remember(talk, "hi", "hello").unwrap();
+        world.post("host", SECRET, text("m2", json!({ "from": ANNA }), "hi")).await;
+        assert_eq!(world.answers(3).await.len(), 3);
     }
 
     #[tokio::test]

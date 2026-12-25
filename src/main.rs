@@ -2,6 +2,7 @@
 
 mod access;
 mod agent;
+mod chat;
 mod keys;
 mod lua;
 mod mcp;
@@ -61,7 +62,7 @@ fn fatal(message: &str) -> ! {
 }
 
 /// What MCP clients use: the protected-resource metadata, and the MCP
-/// endpoint behind the sign-in layer.
+/// endpoint behind the sign-in layer. Beside it, the public chats.
 fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
     let auth = Arc::new(auth);
     // Behind the reverse proxy the Host header is the upstream address or the
@@ -71,7 +72,7 @@ fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
         .with_json_response(true)
         .with_max_request_body_bytes(1024 * 1024)
         .disable_allowed_hosts();
-    let engine = mcp::Engine::new(store);
+    let engine = mcp::Engine::new(store.clone());
     let mcp = StreamableHttpService::new(move || Ok(engine.clone()), Arc::new(NeverSessionManager::default()), config);
     Router::new()
         .route("/.well-known/oauth-protected-resource", get(metadata))
@@ -83,6 +84,7 @@ fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
                 .service(mcp),
         )
         .with_state(auth)
+        .merge(chat::app(store))
 }
 
 async fn metadata(State(auth): State<Arc<Auth>>) -> impl axum::response::IntoResponse {
@@ -320,7 +322,7 @@ pub(crate) mod tests {
             n
         };
         assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tools"]);
-        assert_eq!(names(&admin).await.len(), 16);
+        assert_eq!(names(&admin).await.len(), 17);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),
@@ -329,6 +331,7 @@ pub(crate) mod tests {
             ("define_tool", json!({ "bot": "calculator", "name": "x", "description": "d", "source": "function handler() end" })),
             ("delete_key", json!({ "name": "anthropic" })),
             ("set_memory", json!({ "bot": "calculator", "messages": 4 })),
+            ("set_greeting", json!({ "bot": "calculator", "greeting": "Hi" })),
             ("set_access", json!({ "bot": "calculator", "signed_in": "anyone" })),
             ("set_model", json!({ "bot": "calculator", "provider": "anthropic", "model": "test-model" })),
             ("ask_bot", json!({ "bot": "calculator", "message": "hello" })),

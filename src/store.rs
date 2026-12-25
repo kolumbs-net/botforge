@@ -99,6 +99,8 @@ const MIGRATIONS: &[&str] = &[
        FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
      );
      CREATE INDEX messages_conversation ON messages(owner, bot, talker, conversation, id)",
+    // 5: what a bot says first in a chat on a site.
+    "ALTER TABLE bots ADD COLUMN greeting TEXT NOT NULL DEFAULT ''",
 ];
 
 /// One conversation: between a bot and one person, who may have several.
@@ -165,6 +167,8 @@ pub struct Bot {
     pub id: String,
     pub name: String,
     pub instructions: String,
+    /// What it says first to a visitor of a site.
+    pub greeting: String,
     /// What it thinks with; all empty until chosen with set_model.
     pub provider: String,
     pub model: String,
@@ -220,7 +224,8 @@ fn db_err(e: rusqlite::Error) -> String {
     e.to_string()
 }
 
-const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous, remembers";
+const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous, remembers, \
+     greeting";
 
 fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -239,6 +244,7 @@ fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
             anonymous: r.get(9)?,
         },
         remembers: r.get(10)?,
+        greeting: r.get(11)?,
     })
 }
 
@@ -420,6 +426,17 @@ impl Store {
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
+    pub fn set_greeting(&self, owner: &str, name: &str, greeting: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE bots SET greeting = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, greeting, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
     pub fn set_model(&self, owner: &str, name: &str, provider: &str, model: &str, key: &str) -> Result<(), String> {
         let n = self
             .conn
@@ -558,6 +575,17 @@ impl Store {
             .optional()
             .map_err(db_err)?
             .ok_or_else(|| format!("no bot with id {id} is open to you"))
+    }
+
+    /// The owner and name of the bot with this id, if anyone may use it
+    /// without signing in.
+    pub fn bot_open_to_visitors(&self, id: &str) -> Result<Option<(String, String)>, String> {
+        self.conn
+            .query_row("SELECT owner, name FROM bots WHERE id = ?1 AND anonymous", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(db_err)
     }
 
     /// Other people's bots that list `email`. Bots open to anyone signed in

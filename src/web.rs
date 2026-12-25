@@ -510,7 +510,7 @@ fn failure(status: StatusCode, message: &str) -> Response {
 
 // --- helpers
 
-fn random_token() -> Result<String, String> {
+pub fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     SystemRandom::new().fill(&mut bytes).map_err(|_| "no randomness")?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))

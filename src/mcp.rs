@@ -16,6 +16,7 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use crate::access::{Caller, Role};
 use crate::ops;
 use crate::store::Store;
+use crate::whatsapp::{self, Meta};
 
 const INSTRUCTIONS: &str = "botforge keeps bots on a home server, each user in their own space. A \
 bot is a name, instructions and tools; each tool is a Lua script that runs in a sandbox. Start \
@@ -24,7 +25,8 @@ before relying on it. ask_bot lets the bot itself answer: its model reads the me
 uses its tools. That needs a model chosen with set_model and the user's API key \
 for that provider. The user adds keys on botforge's profile page, in a browser at this \
 server's address without /mcp. Never ask for a key in the chat. A bot is its owner's alone until \
-set_access opens it to others.";
+set_access opens it to others. To let a bot answer on WhatsApp, connect the number once with \
+connect_whatsapp, then choose its bot with set_whatsapp.";
 
 struct ToolDef {
     name: &'static str,
@@ -76,6 +78,14 @@ const TOOLS: &[ToolDef] = &[
     // Readers may ask bots shared with them; ops refuses them their own.
     def("ask_bot", "Ask a bot something: your own, or one that is open to you. Its own model answers, following its instructions and using its tools; for your own bot the result also lists the tools it called and the tokens used. Billed to the API key of the bot's owner, who can read what you ask.",
         Role::Reader, schema_for_type::<ops::AskBot>, false, false),
+    def("connect_whatsapp", "Connect a WhatsApp Business number, once; set_whatsapp then chooses the bot that answers there. First the user adds two keys on the profile page: the access token of their Meta app as whatsapp_token and the app's secret as whatsapp_secret. Checks both with Meta. Connecting a number again changes which keys it uses.",
+        Role::Admin, schema_for_type::<whatsapp::Connect>, false, false),
+    def("set_whatsapp", "Choose the bot that answers on a connected WhatsApp number, and who may write to it. Botforge tells Meta where the bot is. At first only the listed people may write; others get no answer and show in the activity log. What you leave out stays as it is, but a number that was open to anyone closes when its bot changes. The bot only answers, it never writes first. Its answers use your API key, and Meta may charge for them.",
+        Role::Admin, schema_for_type::<whatsapp::Set>, false, false),
+    def("list_whatsapp", "Your connected WhatsApp numbers: the bot that answers on each, and who may write to it.",
+        Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
+    def("disconnect_whatsapp", "Forget a WhatsApp number: no bot answers there any more. The bot, its conversations and your keys stay.",
+        Role::Admin, schema_for_type::<whatsapp::NumberRef>, false, true),
     def("list_keys", "Your stored API keys: name, last 4 characters and when it was set. Never the keys themselves. Keys are added and replaced on botforge's profile page, in a browser.",
         Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
     def("delete_key", "Delete one of your stored API keys. Cannot be undone.",
@@ -87,11 +97,12 @@ const TOOLS: &[ToolDef] = &[
 #[derive(Clone)]
 pub struct Engine {
     store: Arc<Mutex<Store>>,
+    meta: Arc<Meta>,
 }
 
 impl Engine {
-    pub fn new(store: Arc<Mutex<Store>>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<Mutex<Store>>, meta: Arc<Meta>) -> Self {
+        Self { store, meta }
     }
 }
 
@@ -110,8 +121,8 @@ fn tool(def: &ToolDef) -> Tool {
         ToolAnnotations::new()
             .read_only(def.read_only)
             .destructive(def.destructive)
-            // Only a thinking bot reaches outside this server (the model).
-            .open_world(def.name == "ask_bot"),
+            // Only a thinking bot (the model) and WhatsApp reach outside this server.
+            .open_world(def.name == "ask_bot" || (def.name.ends_with("_whatsapp") && !def.read_only)),
     );
     tool
 }
@@ -147,8 +158,14 @@ impl ServerHandler for Engine {
             return Ok(error("forbidden: your role may not do this".into()));
         }
         let args = request.arguments.unwrap_or_default();
-        let store = self.store.clone();
-        let outcome = tokio::task::spawn_blocking(move || ops::call(&name, &args, &caller, &store))
+        let (store, meta) = (self.store.clone(), self.meta.clone());
+        let outcome = tokio::task::spawn_blocking(move || {
+            if name.ends_with("_whatsapp") {
+                whatsapp::call(&name, &args, &caller, &store, &meta)
+            } else {
+                ops::call(&name, &args, &caller, &store)
+            }
+        })
             .await
             .map_err(|e| McpError::internal_error(format!("tool call failed: {e}"), None))?;
         Ok(match outcome {

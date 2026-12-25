@@ -450,6 +450,7 @@ fn keys_html(caller: &Caller, keys: &[KeyInfo], note: &str) -> String {
              <label for=\"value\">API key</label><input id=\"value\" {KEY_FIELD}>\
              <button>Save key</button></form>\
              <p class=\"muted\">Name it after its provider: anthropic, openai, gemini, mistral or openrouter. \
+             For WhatsApp, add your Meta app's access token as whatsapp_token and its app secret as whatsapp_secret. \
              A bot uses the key of that name unless you choose another. \
              Set a spending limit on the key at the provider; botforge has none.</p>"
         )

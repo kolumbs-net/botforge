@@ -96,7 +96,7 @@ fn aad(owner: &str, name: &str) -> Aad<Vec<u8>> {
     Aad::from(format!("{owner}\0{name}").into_bytes())
 }
 
-fn decode_hex(s: &str) -> Option<Vec<u8>> {
+pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }

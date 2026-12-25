@@ -1,7 +1,8 @@
 //! SQLite: bots, their tools, and the activity log. Every row belongs to one
 //! owner (the signed-in user), and every query is scoped to it. The exceptions
 //! are [`Store::bot_open_to`] and [`Store::shared_with`], which reach a bot its
-//! owner has opened to others: they may ask it, never see inside or change it.
+//! owner has opened to others: they may ask it, never see inside or change it;
+//! and [`Store::line_of_bot`], for the messages that come from WhatsApp.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -101,6 +102,31 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX messages_conversation ON messages(owner, bot, talker, conversation, id)",
     // 5: what a bot says first in a chat on a site.
     "ALTER TABLE bots ADD COLUMN greeting TEXT NOT NULL DEFAULT ''",
+    // 6: WhatsApp numbers, each its owner's alone, and the bot that answers
+    // there. `people` holds phone numbers and WhatsApp user ids; `user_id` is
+    // learned when a listed phone number writes, because WhatsApp can leave the
+    // number out later. `whatsapp_seen` recognises messages sent twice.
+    "CREATE TABLE whatsapp (
+       number_id  TEXT PRIMARY KEY,
+       owner      TEXT NOT NULL,
+       phone      TEXT NOT NULL,
+       token_key  TEXT NOT NULL,
+       secret_key TEXT NOT NULL,
+       verify     TEXT NOT NULL DEFAULT '',
+       bot_id     TEXT UNIQUE REFERENCES bots(id) ON DELETE SET NULL,
+       anyone     INTEGER NOT NULL DEFAULT 0
+     );
+     CREATE TABLE whatsapp_people (
+       number_id TEXT NOT NULL REFERENCES whatsapp(number_id) ON DELETE CASCADE,
+       person    TEXT NOT NULL,
+       user_id   TEXT,
+       PRIMARY KEY (number_id, person)
+     );
+     CREATE TABLE whatsapp_seen (
+       message_id TEXT PRIMARY KEY,
+       ts         INTEGER NOT NULL
+     );
+     CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
 ];
 
 /// One conversation: between a bot and one person, who may have several.
@@ -203,6 +229,27 @@ pub struct Activity {
     pub detail: String,
 }
 
+/// A WhatsApp number and the bot that answers there.
+#[derive(Clone, Debug, Serialize)]
+pub struct Line {
+    /// Meta's id for the number.
+    pub number_id: String,
+    #[serde(skip)]
+    pub owner: String,
+    pub phone: String,
+    pub token_key: String,
+    pub secret_key: String,
+    /// The word Meta must repeat when it checks the bot's address.
+    #[serde(skip)]
+    pub verify: String,
+    pub bot: Option<String>,
+    #[serde(skip)]
+    pub bot_id: Option<String>,
+    /// Whether anyone may write to the bot, or only `people`.
+    pub anyone: bool,
+    pub people: Vec<String>,
+}
+
 /// A stored API key as anyone may see it: never the key itself.
 #[derive(Serialize)]
 pub struct KeyInfo {
@@ -226,6 +273,24 @@ fn db_err(e: rusqlite::Error) -> String {
 
 const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous, remembers, \
      greeting";
+
+const LINE: &str = "SELECT w.number_id, w.owner, w.phone, w.token_key, w.secret_key, w.verify, b.name, w.bot_id, w.anyone
+     FROM whatsapp w LEFT JOIN bots b ON b.id = w.bot_id";
+
+fn line_row(r: &rusqlite::Row) -> rusqlite::Result<Line> {
+    Ok(Line {
+        number_id: r.get(0)?,
+        owner: r.get(1)?,
+        phone: r.get(2)?,
+        token_key: r.get(3)?,
+        secret_key: r.get(4)?,
+        verify: r.get(5)?,
+        bot: r.get(6)?,
+        bot_id: r.get(7)?,
+        anyone: r.get(8)?,
+        people: Vec::new(),
+    })
+}
 
 fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
     Ok(Bot {
@@ -585,6 +650,123 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()
+            .map_err(db_err)
+    }
+
+    /// Add a WhatsApp number, or change the name and keys of one the owner
+    /// already has. A number belongs to one owner.
+    pub fn put_line(&self, owner: &str, number_id: &str, phone: &str, token_key: &str, secret_key: &str) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "INSERT INTO whatsapp (number_id, owner, phone, token_key, secret_key) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(number_id) DO UPDATE SET phone = ?3, token_key = ?4, secret_key = ?5 WHERE owner = ?2",
+                params![number_id, owner, phone, token_key, secret_key],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err("this number is connected in another user's space".into()) } else { Ok(()) }
+    }
+
+    pub fn lines(&self, owner: &str) -> Result<Vec<Line>, String> {
+        let mut stmt = self.conn.prepare(&format!("{LINE} WHERE w.owner = ?1 ORDER BY w.phone")).map_err(db_err)?;
+        let rows = stmt.query_map(params![owner], line_row).map_err(db_err)?;
+        let mut lines = rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?;
+        for line in &mut lines {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT person FROM whatsapp_people WHERE number_id = ?1 ORDER BY person")
+                .map_err(db_err)?;
+            let people = stmt.query_map(params![line.number_id], |r| r.get(0)).map_err(db_err)?;
+            line.people = people.collect::<Result<_, _>>().map_err(db_err)?;
+        }
+        Ok(lines)
+    }
+
+    /// The number that the bot with this id answers on, for a call that comes
+    /// from Meta: whose it is follows from the bot. Without the people.
+    pub fn line_of_bot(&self, bot_id: &str) -> Result<Option<Line>, String> {
+        self.conn
+            .query_row(&format!("{LINE} WHERE w.bot_id = ?1"), params![bot_id], line_row)
+            .optional()
+            .map_err(db_err)
+    }
+
+    /// Choose the bot of a number (`None`: no bot answers there) and the word
+    /// Meta must repeat to reach it.
+    pub fn set_line_bot(&self, owner: &str, number_id: &str, bot_id: Option<&str>, verify: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE whatsapp SET bot_id = ?3, verify = ?4 WHERE owner = ?1 AND number_id = ?2",
+                params![owner, number_id, bot_id, verify],
+            )
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// Choose who may write to a number. `people` replaces the whole list;
+    /// who stays on it keeps the user id learned from them.
+    pub fn set_line_people(&self, owner: &str, number_id: &str, anyone: bool, people: Option<&[String]>) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let n = tx
+            .execute(
+                "UPDATE whatsapp SET anyone = ?3 WHERE owner = ?1 AND number_id = ?2",
+                params![owner, number_id, anyone],
+            )
+            .map_err(db_err)?;
+        if let Some(people) = people.filter(|_| n > 0) {
+            let list = serde_json::to_string(people).map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM whatsapp_people WHERE number_id = ?1 AND person NOT IN (SELECT value FROM json_each(?2))",
+                params![number_id, list],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO whatsapp_people (number_id, person) SELECT ?1, value FROM json_each(?2)",
+                params![number_id, list],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    pub fn delete_line(&self, owner: &str, number_id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM whatsapp WHERE owner = ?1 AND number_id = ?2", params![owner, number_id])
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// Whether this person may write to the number. A listed phone number that
+    /// comes with a user id is remembered under both.
+    pub fn may_write(&self, number_id: &str, phone: Option<&str>, user_id: Option<&str>) -> Result<bool, String> {
+        if let (Some(phone), Some(id)) = (phone, user_id) {
+            self.conn
+                .execute(
+                    "UPDATE whatsapp_people SET user_id = ?3 WHERE number_id = ?1 AND person = ?2",
+                    params![number_id, phone, id],
+                )
+                .map_err(db_err)?;
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM whatsapp WHERE number_id = ?1 AND anyone) OR EXISTS (
+                   SELECT 1 FROM whatsapp_people WHERE number_id = ?1 AND (person IN (?2, ?3) OR user_id = ?3))",
+                params![number_id, phone, user_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)
+    }
+
+    /// Note a WhatsApp message; false if it was here before. Meta repeats a
+    /// message for up to 7 days, so older ones are forgotten.
+    pub fn first_seen(&self, message_id: &str) -> Result<bool, String> {
+        let now = chrono::Utc::now().timestamp();
+        self.conn
+            .execute("DELETE FROM whatsapp_seen WHERE ts < ?1", params![now - 8 * 24 * 3600])
+            .map_err(db_err)?;
+        self.conn
+            .execute("INSERT OR IGNORE INTO whatsapp_seen (message_id, ts) VALUES (?1, ?2)", params![message_id, now])
+            .map(|n| n == 1)
             .map_err(db_err)
     }
 

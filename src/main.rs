@@ -11,6 +11,7 @@ mod ops;
 mod provider;
 mod store;
 mod web;
+mod whatsapp;
 
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +23,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 
 use access::Auth;
 use store::Store;
+use whatsapp::Meta;
 
 #[tokio::main]
 async fn main() {
@@ -40,10 +42,11 @@ async fn main() {
     }
 
     let store = Arc::new(Mutex::new(store));
-    let mut app = app(store.clone(), Auth::from_env());
+    let public_url = var("BOTFORGE_PUBLIC_URL", "http://localhost:9700");
+    let mut app = app(store.clone(), Auth::from_env(), Meta::new(whatsapp::GRAPH, &public_url));
     // The profile page is the root of the same address, so it needs a host
     // name that is botforge's alone.
-    match web::Web::new(&var("BOTFORGE_PUBLIC_URL", "http://localhost:9700"), Auth::from_env(), store, web::post_over_https()) {
+    match web::Web::new(&public_url, Auth::from_env(), store, web::post_over_https()) {
         Ok(web) => app = app.merge(web::app(web)),
         Err(e) => eprintln!("botforge: running without the profile page: {e}"),
     }
@@ -62,9 +65,9 @@ fn fatal(message: &str) -> ! {
 }
 
 /// What MCP clients use: the protected-resource metadata, and the MCP
-/// endpoint behind the sign-in layer. Beside it, the public chats.
-fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
-    let auth = Arc::new(auth);
+/// endpoint behind the sign-in layer. Beside it, the public chats and WhatsApp.
+fn app(store: Arc<Mutex<Store>>, auth: Auth, meta: Meta) -> Router {
+    let (auth, meta) = (Arc::new(auth), Arc::new(meta));
     // Behind the reverse proxy the Host header is the upstream address or the
     // public one; requests are authenticated, so any Host is accepted.
     let config = StreamableHttpServerConfig::default()
@@ -72,7 +75,7 @@ fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
         .with_json_response(true)
         .with_max_request_body_bytes(1024 * 1024)
         .disable_allowed_hosts();
-    let engine = mcp::Engine::new(store.clone());
+    let engine = mcp::Engine::new(store.clone(), meta.clone());
     let mcp = StreamableHttpService::new(move || Ok(engine.clone()), Arc::new(NeverSessionManager::default()), config);
     Router::new()
         .route("/.well-known/oauth-protected-resource", get(metadata))
@@ -84,7 +87,8 @@ fn app(store: Arc<Mutex<Store>>, auth: Auth) -> Router {
                 .service(mcp),
         )
         .with_state(auth)
-        .merge(chat::app(store))
+        .merge(chat::app(store.clone()))
+        .merge(whatsapp::app(store, meta))
 }
 
 async fn metadata(State(auth): State<Arc<Auth>>) -> impl axum::response::IntoResponse {
@@ -179,7 +183,7 @@ pub(crate) mod tests {
         fn start_with(vault: Option<crate::keys::Vault>) -> Self {
             let signer = Signer::new();
             let store = Arc::new(Mutex::new(Store::open(":memory:").unwrap().with_vault(vault)));
-            let app = app(store.clone(), signer.auth());
+            let app = app(store.clone(), signer.auth(), Meta::new("http://127.0.0.1:9", BASE));
             Self { app, store, signer: Arc::new(signer) }
         }
 
@@ -321,8 +325,8 @@ pub(crate) mod tests {
             n.sort();
             n
         };
-        assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tools"]);
-        assert_eq!(names(&admin).await.len(), 17);
+        assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tools", "list_whatsapp"]);
+        assert_eq!(names(&admin).await.len(), 21);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),

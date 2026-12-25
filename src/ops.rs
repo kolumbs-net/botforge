@@ -20,7 +20,7 @@ use crate::store::{Conversation, Said, SignedIn, Store, Tool};
 const MAX_ACTIVITY: u32 = 200;
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_KEY: usize = 4096;
-const MAX_MESSAGE: usize = 100_000;
+pub const MAX_MESSAGE: usize = 100_000;
 const MAX_PEOPLE: usize = 200;
 /// The most earlier messages a bot can be set to see.
 const MAX_REMEMBERED: u32 = 200;
@@ -47,6 +47,13 @@ pub struct CreateBot {
 pub struct SetInstructions {
     pub bot: String,
     pub instructions: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetGreeting {
+    pub bot: String,
+    pub greeting: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -123,7 +130,7 @@ pub struct SetAccess {
     /// The email addresses people sign in with. Replaces the whole list; counts only while signed_in is listed
     #[serde(default)]
     pub people: Option<Vec<String>>,
-    /// Whether visitors who are not signed in may use the bot. Stored for now: there is no way in for them yet
+    /// Whether visitors who are not signed in may use the bot. Anyone on the internet who knows the bot's id then can
     #[serde(default)]
     pub anonymous: Option<bool>,
 }
@@ -187,6 +194,14 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             let bot = checked("bot", a.bot)?;
             logged(store, caller, name, Some(&bot), || {
                 lock().set_instructions(me, &bot, &a.instructions)?;
+                Ok((json!({ "updated": bot }), String::new()))
+            })
+        }
+        "set_greeting" => {
+            let a: SetGreeting = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            logged(store, caller, name, Some(&bot), || {
+                lock().set_greeting(me, &bot, &a.greeting)?;
                 Ok((json!({ "updated": bot }), String::new()))
             })
         }
@@ -337,6 +352,46 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
     }
 }
 
+/// The name under which visitors who are not signed in appear in the activity
+/// log and to the bot's tools. It is no email address, so it is nobody's.
+const VISITOR: &str = "visitor";
+
+/// A public bot, as a visitor of a site meets it.
+pub struct PublicBot {
+    owner: String,
+    pub name: String,
+}
+
+/// The bot with this id, if its owner lets anonymous visitors in.
+pub fn public_bot(store: &Mutex<Store>, id: &str) -> Option<PublicBot> {
+    let found = store.lock().unwrap_or_else(|e| e.into_inner()).bot_open_to_visitors(id);
+    found.ok().flatten().map(|(owner, name)| PublicBot { owner, name })
+}
+
+impl PublicBot {
+    pub fn talk<'a>(&'a self, session: &'a str) -> Conversation<'a> {
+        Conversation { owner: &self.owner, bot: &self.name, talker: VISITOR, name: session }
+    }
+
+    /// What the bot says first, if this session is new and there is a greeting.
+    pub fn greeting(&self, store: &Mutex<Store>, session: &str) -> Option<String> {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let new = store.said(self.talk(session), 1).is_ok_and(|said| said.is_empty());
+        let greeting = store.bot(&self.owner, &self.name).ok()?.greeting;
+        (new && !greeting.trim().is_empty()).then_some(greeting)
+    }
+
+    /// Answer a visitor. Why it failed is only in the owner's activity log.
+    pub fn answer(&self, store: &Mutex<Store>, session: &str, message: &str) -> Option<String> {
+        let visitor = Caller { email: VISITOR.into(), role: Role::Reader };
+        let talk = Some(self.talk(session));
+        let outcome = logged_for(store, &self.owner, &visitor, "chat", Some(&self.name), || {
+            ask(store, &self.owner, &self.name, talk, message, &visitor, Provider::call)
+        });
+        outcome.ok()?["answer"].as_str().filter(|a| !a.trim().is_empty()).map(str::to_string)
+    }
+}
+
 /// Let a bot answer, in the conversation `talk` if there is one. Its
 /// instructions, tools and key are its owner's; its tools learn who is asking.
 /// `send` makes one model call.
@@ -430,7 +485,7 @@ fn valid_model(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':' | '@'))
 }
 
-fn valid_conversation(s: &str) -> bool {
+pub fn valid_conversation(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 

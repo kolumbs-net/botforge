@@ -53,6 +53,8 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::CreateBot>, false, false),
     def("set_instructions", "Replace a bot's instructions.",
         Role::Admin, schema_for_type::<ops::SetInstructions>, false, false),
+    def("set_greeting", "Set what a bot says first when a visitor of a site opens a new chat with it. An empty greeting means the bot waits for the visitor.",
+        Role::Admin, schema_for_type::<ops::SetGreeting>, false, false),
     def("delete_bot", "Delete a bot and all its tools. Cannot be undone.",
         Role::Admin, schema_for_type::<ops::BotRef>, false, true),
     def("define_tool", "Give a bot a tool, or replace the tool of the same name. The source is checked before it is stored.",
@@ -69,7 +71,7 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::SetModel>, false, false),
     def("set_memory", "Set how many earlier messages of a conversation a bot sees with each new one (10 unless changed). More lets it follow longer talks, and makes every answer cost more.",
         Role::Admin, schema_for_type::<ops::SetMemory>, false, false),
-    def("set_access", "Choose who may use a bot besides you: other signed-in users, anonymous visitors, or nobody (as every bot starts). What you leave out stays as it is. Others can only ask the bot, by its id: they never get its instructions, tools or settings, though a bot may repeat its instructions when asked, so keep secrets out of them. Their questions are billed to your API key and show in your activity log.",
+    def("set_access", "Choose who may use a bot besides you: other signed-in users, anonymous visitors, or nobody (as every bot starts). Anonymous access puts the bot on the internet: anyone who knows its id can chat with it at the WebSocket address /chat/<id> of this server. What you leave out stays as it is. Others can only ask the bot, by its id: they never get its instructions, tools or settings, though a bot may repeat its instructions when asked, so keep secrets out of them. Their questions are billed to your API key and show in your activity log.",
         Role::Admin, schema_for_type::<ops::SetAccess>, false, false),
     // Readers may ask bots shared with them; ops refuses them their own.
     def("ask_bot", "Ask a bot something: your own, or one that is open to you. Its own model answers, following its instructions and using its tools; for your own bot the result also lists the tools it called and the tokens used. Billed to the API key of the bot's owner, who can read what you ask.",

@@ -375,25 +375,39 @@ impl PublicBot {
 
     /// What the bot says first, if this session is new and there is a greeting.
     pub fn greeting(&self, store: &Mutex<Store>, session: &str) -> Option<String> {
-        let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        let new = store.said(self.talk(session), 1).is_ok_and(|said| said.is_empty());
-        let greeting = store.bot(&self.owner, &self.name).ok()?.greeting;
-        (new && !greeting.trim().is_empty()).then_some(greeting)
+        greeting(store, self.talk(session))
     }
 
     /// Answer a visitor. Why it failed is only in the owner's activity log.
     pub fn answer(&self, store: &Mutex<Store>, session: &str, message: &str) -> Option<String> {
-        answer_guest(store, self.talk(session), VISITOR, "chat", message)
+        answer_guest(store, self.talk(session), VISITOR, "", "chat", message)
     }
 }
 
+/// What the bot says first, if nothing has been said in this conversation and
+/// there is a greeting.
+pub fn greeting(store: &Mutex<Store>, talk: Conversation) -> Option<String> {
+    let store = store.lock().unwrap_or_else(|e| e.into_inner());
+    let new = store.said(talk, 1).is_ok_and(|said| said.is_empty());
+    let greeting = store.bot(talk.owner, talk.bot).ok()?.greeting;
+    (new && !greeting.trim().is_empty()).then_some(greeting)
+}
+
 /// Answer someone who is not signed in here, whom the log and the bot's tools
-/// call `guest`; `op` is the way they came. `None` if there is no answer: the
-/// reason is only in the owner's activity log.
-pub fn answer_guest(store: &Mutex<Store>, talk: Conversation, guest: &str, op: &str, message: &str) -> Option<String> {
+/// call `guest`; `about` tells the bot what is known of them, and `op` is the
+/// way they came. `None` if there is no answer: the reason is only in the
+/// owner's activity log.
+pub fn answer_guest(
+    store: &Mutex<Store>,
+    talk: Conversation,
+    guest: &str,
+    about: &str,
+    op: &str,
+    message: &str,
+) -> Option<String> {
     let caller = Caller { email: guest.into(), role: Role::Reader };
     let outcome = logged_for(store, talk.owner, &caller, op, Some(talk.bot), || {
-        ask(store, talk.owner, talk.bot, Some(talk), message, &caller, Provider::call)
+        ask_knowing(store, talk.owner, talk.bot, Some(talk), about, message, &caller, Provider::call)
     });
     outcome.ok()?["answer"].as_str().filter(|a| !a.trim().is_empty()).map(str::to_string)
 }
@@ -406,6 +420,22 @@ fn ask(
     owner: &str,
     bot: &str,
     talk: Option<Conversation>,
+    message: &str,
+    caller: &Caller,
+    send: impl Fn(Provider, &str, &Value) -> Result<Value, String>,
+) -> Result<(Value, String), String> {
+    ask_knowing(store, owner, bot, talk, "", message, caller, send)
+}
+
+/// The same, with `about`: what the bot is told of who is asking, after its
+/// instructions.
+#[allow(clippy::too_many_arguments)]
+fn ask_knowing(
+    store: &Mutex<Store>,
+    owner: &str,
+    bot: &str,
+    talk: Option<Conversation>,
+    about: &str,
     message: &str,
     caller: &Caller,
     send: impl Fn(Provider, &str, &Value) -> Result<Value, String>,
@@ -429,10 +459,11 @@ fn ask(
         (stored, provider, tools, key, said)
     };
     said.push(Said { by_bot: false, text: message.into() });
+    let instructions = format!("{}\n\n{about}", stored.instructions);
     let answer = agent::answer(
         provider,
         &stored.model,
-        &stored.instructions,
+        instructions.trim_end(),
         &tools,
         &said,
         |body| send(provider, &key, body),
@@ -999,6 +1030,21 @@ mod tests {
         assert_eq!(bots["bots"][0]["access"], json!({ "signed_in": "nobody", "people": [], "anonymous": false }));
         assert_ne!(id_of(&s, "calculator"), old);
         assert!(!let_in(&s, &user("anna@example.org", Role::Admin), &old));
+    }
+
+    #[test]
+    fn what_is_known_of_the_person_follows_the_instructions() {
+        let s = Mutex::new(Store::open(":memory:").unwrap().with_vault(crate::keys::Vault::from_hex(&"11".repeat(32)).ok()));
+        go(&s, "create_bot", json!({ "name": "helper", "instructions": "Be kind." })).unwrap();
+        go(&s, "set_key", json!({ "name": "anthropic", "value": "sk-test-0123456789-0123456789" })).unwrap();
+        go(&s, "set_model", json!({ "bot": "helper", "provider": "anthropic", "model": "m" })).unwrap();
+        for (about, system) in [("", "Be kind."), ("It is Anna.", "Be kind.\n\nIt is Anna.")] {
+            let send = |_: Provider, _: &str, body: &Value| {
+                assert_eq!(body["system"], json!(system));
+                Ok(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "ok" }] }))
+            };
+            ask_knowing(&s, "admin@example.org", "helper", None, about, "hi", &admin(), send).unwrap();
+        }
     }
 
     #[test]

@@ -7,8 +7,10 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::keys::Vault;
+use crate::lua::{Change, Saved};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
 const SCHEMA: &str = "
@@ -127,7 +129,22 @@ const MIGRATIONS: &[&str] = &[
        ts         INTEGER NOT NULL
      );
      CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
+    // 7: what a bot's tools save. `person` is whose it is; empty: shared by
+    // everyone who uses the bot. `value` is JSON.
+    "CREATE TABLE saved (
+       owner  TEXT NOT NULL,
+       bot    TEXT NOT NULL,
+       person TEXT NOT NULL,
+       key    TEXT NOT NULL,
+       value  TEXT NOT NULL,
+       PRIMARY KEY (owner, bot, person, key),
+       FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
+     )",
 ];
+
+/// The most all of a bot's tools may have saved, for everyone together, so
+/// that a bot open to strangers cannot fill the disk.
+const MAX_SAVED_BY_BOT: i64 = 50 * 1024 * 1024;
 
 /// One conversation: between a bot and one person, who may have several.
 #[derive(Clone, Copy)]
@@ -624,6 +641,53 @@ impl Store {
             .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)
+    }
+
+    /// What a bot's tools have saved for `person`, and for everyone.
+    pub fn saved(&self, owner: &str, bot: &str, person: &str) -> Result<Saved, String> {
+        let shelf = |person: &str| -> rusqlite::Result<BTreeMap<String, serde_json::Value>> {
+            let mut stmt = self.conn.prepare("SELECT key, value FROM saved WHERE owner = ?1 AND bot = ?2 AND person = ?3")?;
+            let rows = stmt.query_map(params![owner, bot, person], |r| Ok((r.get(0)?, parse_params(&r.get::<_, String>(1)?))))?;
+            rows.collect()
+        };
+        Ok(Saved { mine: shelf(person).map_err(db_err)?, shared: shelf("").map_err(db_err)? })
+    }
+
+    /// Keep what a tool changed, all of it or nothing. False, and nothing
+    /// kept, if what is saved is no longer `before`, which the tool worked from.
+    pub fn save(&self, owner: &str, bot: &str, person: &str, before: &Saved, changes: &[Change]) -> Result<bool, String> {
+        if self.saved(owner, bot, person)? != *before {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        for change in changes {
+            let whose = if change.shared { "" } else { person };
+            match &change.value {
+                Some(value) => tx.execute(
+                    "INSERT OR REPLACE INTO saved (owner, bot, person, key, value) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![owner, bot, whose, change.key, value.to_string()],
+                ),
+                None => tx.execute(
+                    "DELETE FROM saved WHERE owner = ?1 AND bot = ?2 AND person = ?3 AND key = ?4",
+                    params![owner, bot, whose, change.key],
+                ),
+            }
+            .map_err(db_err)?;
+        }
+        if changes.iter().any(|c| c.value.is_some()) {
+            let size: i64 = tx
+                .query_row(
+                    "SELECT total(octet_length(key) + octet_length(value)) FROM saved WHERE owner = ?1 AND bot = ?2",
+                    params![owner, bot],
+                    |r| r.get::<_, f64>(0).map(|n| n as i64),
+                )
+                .map_err(db_err)?;
+            if size > MAX_SAVED_BY_BOT {
+                return Err(format!("this bot has no room to save more: at most {MAX_SAVED_BY_BOT} bytes"));
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(true)
     }
 
     /// The owner and name of the bot with this id, if the signed-in user

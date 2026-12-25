@@ -19,7 +19,7 @@ use crate::store::Store;
 use crate::whatsapp::{self, Meta};
 
 const INSTRUCTIONS: &str = "botforge keeps bots on a home server, each user in their own space. A \
-bot is a name, instructions and tools; each tool is a Lua script that runs in a sandbox. Start \
+bot is a name, instructions and tools; each tool is a Lua script that runs in a sandbox and can save things for later calls. Start \
 with list_bots. To give a bot a tool, write it with define_tool, then try it with test_tool \
 before relying on it. ask_bot lets the bot itself answer: its model reads the message and \
 uses its tools. That needs a model chosen with set_model and the user's API key \
@@ -57,7 +57,7 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::SetInstructions>, false, false),
     def("set_greeting", "Set what a bot says first to someone new: when a visitor of a site opens a chat, and on WhatsApp before its first answer to a person, as a message of its own. It is sent word for word, so it suits a privacy note. An empty greeting means the bot says nothing first.",
         Role::Admin, schema_for_type::<ops::SetGreeting>, false, false),
-    def("delete_bot", "Delete a bot and all its tools. Cannot be undone.",
+    def("delete_bot", "Delete a bot, all its tools and everything they saved. Cannot be undone.",
         Role::Admin, schema_for_type::<ops::BotRef>, false, true),
     def("define_tool", "Give a bot a tool, or replace the tool of the same name. The source is checked before it is stored.",
         Role::Admin, schema_for_type::<ops::DefineTool>, false, false),
@@ -67,7 +67,7 @@ const TOOLS: &[ToolDef] = &[
         Role::Reader, schema_for_type::<ops::ToolRef>, true, false),
     def("delete_tool", "Remove a tool from a bot. Cannot be undone.",
         Role::Admin, schema_for_type::<ops::ToolRef>, false, true),
-    def("test_tool", "Run one of a bot's tools in the sandbox with the given arguments, and return its result, printed lines and time taken.",
+    def("test_tool", "Run one of a bot's tools in the sandbox with the given arguments, and return its result, printed lines, what it saved and time taken. What it saves is really kept, as yours.",
         Role::Admin, schema_for_type::<ops::TestTool>, false, false),
     def("set_model", "Choose what a bot thinks with: a provider, one of its models, and which of your stored keys to use.",
         Role::Admin, schema_for_type::<ops::SetModel>, false, false),

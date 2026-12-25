@@ -2,21 +2,47 @@
 //! parts of the standard library (table, string, math, utf8) and the functions
 //! botforge grants: no files, no operating system, no network, no loading of
 //! other code. Memory and running time are capped.
+//!
+//! A tool can save things in two places, `mine` and `shared`. It works on a
+//! copy, and its changes come back with the result: a tool that fails saves
+//! nothing, and running it again has no other effect.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
 use mlua::serde::SerializeOptions;
-use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
-use serde::Serialize;
+use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value as LuaValue, VmState};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 pub const TIME_LIMIT: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_LINES: usize = 100;
 const MAX_LINE: usize = 1000;
+const MAX_SAVED_KEY: usize = 200;
+/// The most that `mine` of one person, or `shared` of one bot, may hold: the
+/// bytes of its keys and of its values as JSON.
+const MAX_SAVED: usize = 1024 * 1024;
+
+/// What a bot's tools have saved, as far as one call sees it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Saved {
+    /// Belongs to the person the bot talks with; nobody else's call sees it.
+    pub mine: BTreeMap<String, Value>,
+    /// The same for everyone who uses the bot.
+    pub shared: BTreeMap<String, Value>,
+}
+
+/// One thing a tool saved, or deleted if there is no value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub shared: bool,
+    pub key: String,
+    pub value: Option<Value>,
+}
 
 /// What a tool call produced.
 #[derive(Debug, Serialize)]
@@ -25,16 +51,87 @@ pub struct Outcome {
     /// Lines the tool printed with `print`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<String>,
+    /// What the tool saved or deleted, each key once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub saved: Vec<Change>,
     pub duration_ms: u128,
 }
 
 struct Sandbox {
     lua: Lua,
     output: Rc<RefCell<Vec<String>>>,
+    mine: Rc<RefCell<Shelf>>,
+    shared: Rc<RefCell<Shelf>>,
+}
+
+/// The working copy behind `mine` or `shared`.
+struct Shelf {
+    now: BTreeMap<String, Value>,
+    size: usize,
+    changes: BTreeMap<String, Option<Value>>,
+}
+
+fn saved_size(key: &str, value: &Value) -> usize {
+    key.len() + value.to_string().len()
+}
+
+impl Shelf {
+    fn new(now: &BTreeMap<String, Value>) -> Self {
+        let size = now.iter().map(|(k, v)| saved_size(k, v)).sum();
+        Self { now: now.clone(), size, changes: BTreeMap::new() }
+    }
+
+    fn put(&mut self, key: String, value: Option<Value>) -> Result<(), String> {
+        if key.is_empty() || key.len() > MAX_SAVED_KEY {
+            return Err(format!("a key must be 1 to {MAX_SAVED_KEY} bytes"));
+        }
+        let before = self.now.get(&key).map_or(0, |v| saved_size(&key, v));
+        let after = value.as_ref().map_or(0, |v| saved_size(&key, v));
+        let size = self.size - before + after;
+        if after > before && size > MAX_SAVED {
+            return Err(format!("no room to save {key}: at most {MAX_SAVED} bytes"));
+        }
+        self.size = size;
+        match &value {
+            Some(v) => self.now.insert(key.clone(), v.clone()),
+            None => self.now.remove(&key),
+        };
+        self.changes.insert(key, value);
+        Ok(())
+    }
+
+    fn changes(&self, shared: bool) -> impl Iterator<Item = Change> {
+        self.changes.iter().map(move |(key, value)| Change { shared, key: key.clone(), value: value.clone() })
+    }
+}
+
+/// The table a tool sees as `mine` or `shared`.
+fn shelf_table(lua: &Lua, shelf: &Rc<RefCell<Shelf>>) -> mlua::Result<Table> {
+    let table = lua.create_table()?;
+    let s = shelf.clone();
+    table.set("get", lua.create_function(move |lua, key: String| {
+        s.borrow().now.get(&key).map_or(Ok(LuaValue::Nil), |v| to_lua(lua, v).map_err(mlua::Error::runtime))
+    })?)?;
+    let s = shelf.clone();
+    table.set("set", lua.create_function(move |lua, (key, value): (String, LuaValue)| {
+        let value = match value {
+            LuaValue::Nil => None,
+            v => Some(lua.from_value(v).map_err(|e| mlua::Error::runtime(format!("cannot save {key}: {}", describe(e))))?),
+        };
+        s.borrow_mut().put(key, value).map_err(mlua::Error::runtime)
+    })?)?;
+    let s = shelf.clone();
+    table.set("delete", lua.create_function(move |_, key: String| s.borrow_mut().put(key, None).map_err(mlua::Error::runtime))?)?;
+    let s = shelf.clone();
+    table.set("keys", lua.create_function(move |_, prefix: Option<String>| {
+        let prefix = prefix.unwrap_or_default();
+        Ok(s.borrow().now.keys().filter(|k| k.starts_with(&prefix)).cloned().collect::<Vec<_>>())
+    })?)?;
+    Ok(table)
 }
 
 impl Sandbox {
-    fn new(time_limit: Duration) -> Result<Self, String> {
+    fn new(time_limit: Duration, saved: &Saved) -> Result<Self, String> {
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(describe)?;
         lua.set_memory_limit(MEMORY_LIMIT).map_err(describe)?;
@@ -63,6 +160,12 @@ impl Sandbox {
             .map_err(describe)?;
         globals.set("print", print).map_err(describe)?;
 
+        let mine = Rc::new(RefCell::new(Shelf::new(&saved.mine)));
+        let shared = Rc::new(RefCell::new(Shelf::new(&saved.shared)));
+        for (name, shelf) in [("mine", &mine), ("shared", &shared)] {
+            shelf_table(&lua, shelf).and_then(|t| globals.set(name, t)).map_err(describe)?;
+        }
+
         let deadline = Instant::now() + time_limit;
         lua.set_hook(HookTriggers::default().every_nth_instruction(1000), move |_, _| {
             if Instant::now() > deadline {
@@ -73,7 +176,7 @@ impl Sandbox {
         })
         .map_err(describe)?;
 
-        Ok(Self { lua, output })
+        Ok(Self { lua, output, mine, shared })
     }
 
     /// Run the tool's top level and return its `handler`.
@@ -94,18 +197,19 @@ impl Sandbox {
 
 /// Check that `source` loads and defines `handler`, without calling it.
 pub fn check(source: &str) -> Result<(), String> {
-    isolated(TIME_LIMIT, || Sandbox::new(TIME_LIMIT)?.load(source).map(|_| json!(null))).map(|_| ())
+    isolated(TIME_LIMIT, || Sandbox::new(TIME_LIMIT, &Saved::default())?.load(source).map(|_| json!(null))).map(|_| ())
 }
 
-/// Call the tool's `handler(ctx, params)` and return what it gave back.
-pub fn run(source: &str, ctx: &Value, params: &Value) -> Result<Outcome, String> {
-    run_with_limit(source, ctx, params, TIME_LIMIT)
+/// Call the tool's `handler(ctx, params)` and return what it gave back and
+/// what it changed in `saved`; keeping the changes is up to the caller.
+pub fn run(source: &str, ctx: &Value, params: &Value, saved: &Saved) -> Result<Outcome, String> {
+    run_with_limit(source, ctx, params, saved, TIME_LIMIT)
 }
 
-fn run_with_limit(source: &str, ctx: &Value, params: &Value, limit: Duration) -> Result<Outcome, String> {
+fn run_with_limit(source: &str, ctx: &Value, params: &Value, saved: &Saved, limit: Duration) -> Result<Outcome, String> {
     let started = Instant::now();
     let v = isolated(limit, || {
-        let sandbox = Sandbox::new(limit)?;
+        let sandbox = Sandbox::new(limit, saved)?;
         let handler = sandbox.load(source)?;
         let ctx = to_lua(&sandbox.lua, ctx)?;
         let params = to_lua(&sandbox.lua, params)?;
@@ -119,13 +223,16 @@ fn run_with_limit(source: &str, ctx: &Value, params: &Value, limit: Duration) ->
                 .map_err(|e| format!("handler returned something that is not JSON: {}", describe(e)))?,
         };
         let output = sandbox.output.borrow().clone();
-        Ok(json!({ "result": result, "output": output }))
+        let (mine, shared) = (sandbox.mine.borrow(), sandbox.shared.borrow());
+        let saved: Vec<Change> = mine.changes(false).chain(shared.changes(true)).collect();
+        Ok(json!({ "result": result, "output": output, "saved": saved }))
     })?;
     let output = v["output"]
         .as_array()
         .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    Ok(Outcome { result: v["result"].clone(), output, duration_ms: started.elapsed().as_millis() })
+    let saved = Vec::deserialize(&v["saved"]).map_err(|_| "the sandbox crashed".to_string())?;
+    Ok(Outcome { result: v["result"].clone(), output, saved, duration_ms: started.elapsed().as_millis() })
 }
 
 /// How long past the limit a sandbox may take before it is killed. Within the
@@ -295,7 +402,7 @@ mod tests {
     }
 
     fn run_src(body: &str) -> Result<Outcome, String> {
-        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}))
+        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}), &Saved::default())
     }
 
     /// Runs `source` on its own thread and gives up after `wait`: a sandbox
@@ -304,7 +411,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let source = source.to_string();
         thread::spawn(move || {
-            let _ = tx.send(run(&source, &ctx(), &json!({})));
+            let _ = tx.send(run(&source, &ctx(), &json!({}), &Saved::default()));
         });
         rx.recv_timeout(wait).ok()
     }
@@ -312,7 +419,7 @@ mod tests {
     #[test]
     fn add_returns_the_sum() {
         let src = "function handler(ctx, params) return params.a + params.b end";
-        let out = run(src, &ctx(), &json!({ "a": 2, "b": 2 })).unwrap();
+        let out = run(src, &ctx(), &json!({ "a": 2, "b": 2 }), &Saved::default()).unwrap();
         assert_eq!(out.result, json!(4));
     }
 
@@ -355,7 +462,7 @@ mod tests {
     #[test]
     fn endless_loop_stops_at_the_time_limit() {
         let started = Instant::now();
-        let err = run_with_limit("function handler() while true do end end", &ctx(), &json!({}), Duration::from_millis(300))
+        let err = run_with_limit("function handler() while true do end end", &ctx(), &json!({}), &Saved::default(), Duration::from_millis(300))
             .unwrap_err();
         assert!(err.contains("time limit"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -426,5 +533,41 @@ mod tests {
     fn non_json_results_are_errors() {
         let err = run_src("return function() end").unwrap_err();
         assert!(err.contains("not JSON"), "{err}");
+    }
+
+    fn with_saved(saved: &Saved, body: &str) -> Result<Outcome, String> {
+        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}), saved)
+    }
+
+    #[test]
+    fn a_tool_reads_what_is_saved_and_returns_its_changes() {
+        let saved = Saved {
+            mine: BTreeMap::from([("a/1".into(), json!({ "n": 1 })), ("a/2".into(), json!("two")), ("b".into(), json!(3))]),
+            shared: BTreeMap::from([("a/3".into(), json!([1, 2]))]),
+        };
+        let out = with_saved(
+            &saved,
+            "mine.set('a/1', { n = mine.get('a/1').n + 1 })
+             mine.delete('a/2')
+             shared.set('x', true)
+             return { keys = mine.keys('a/'), n = mine.get('a/1').n, gone = mine.get('a/2') == nil, all = #mine.keys(), list = shared.get('a/3') }",
+        )
+        .unwrap();
+        assert_eq!(out.result, json!({ "keys": ["a/1"], "n": 2, "gone": true, "all": 2, "list": [1, 2] }));
+        let change = |shared, key: &str, value| Change { shared, key: key.into(), value };
+        assert_eq!(
+            out.saved,
+            [change(false, "a/1", Some(json!({ "n": 2 }))), change(false, "a/2", None), change(true, "x", Some(json!(true)))]
+        );
+    }
+
+    #[test]
+    fn what_a_tool_may_save_is_bounded() {
+        let none = Saved::default();
+        assert!(with_saved(&none, "mine.set('', 1)").unwrap_err().contains("key"));
+        assert!(with_saved(&none, "mine.set(string.rep('k', 201), 1)").unwrap_err().contains("key"));
+        assert!(with_saved(&none, "mine.set('f', print)").unwrap_err().contains("cannot save f"));
+        let fill = "local s = string.rep('x', 100000) for i = 1, 100 do shared.set('k' .. i, s) end";
+        assert!(with_saved(&none, fill).unwrap_err().contains("no room"));
     }
 }

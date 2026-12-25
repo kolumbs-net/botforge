@@ -79,6 +79,13 @@ pub struct DefineTool {
     /// math and utf8 libraries and print (its lines come back from test_tool). Not available:
     /// files, the operating system, the network, require or load. Each call has a fresh
     /// state, at most 16 MB of memory and 2 seconds.
+    ///
+    /// To keep something between calls, save it in mine or shared. mine belongs to the person the
+    /// bot is talking with, and no other person's call can reach it; shared is one for everyone who
+    /// uses the bot. Both work the same: mine.set(key, value) with a string key of at most 200 bytes
+    /// and any value that fits JSON; mine.get(key), nil if there is none; mine.delete(key); and
+    /// mine.keys(prefix), a sorted list of the keys that start with prefix, or of all. Each holds
+    /// 1 MB. A call that ends in an error saves nothing. All tools of a bot see the same.
     pub source: String,
 }
 
@@ -256,7 +263,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             logged(store, caller, name, Some(&bot), || {
                 let stored = lock().tool(me, &bot, &tool)?;
                 // The lock is not held while the tool runs.
-                let outcome = run_tool(&stored, &arguments, caller)?;
+                let outcome = run_tool(store, me, me, &stored, &arguments, caller)?;
                 let detail = format!("tool {tool}({arguments}) → {}", outcome.result);
                 Ok((serde_json::to_value(outcome).map_err(|e| e.to_string())?, detail))
             })
@@ -406,8 +413,10 @@ pub fn answer_guest(
     message: &str,
 ) -> Option<String> {
     let caller = Caller { email: guest.into(), role: Role::Reader };
+    // `guest` may be one word for all of them; the conversation is one person's.
+    let person = format!("{}:{}", talk.talker, talk.name);
     let outcome = logged_for(store, talk.owner, &caller, op, Some(talk.bot), || {
-        ask_knowing(store, talk.owner, talk.bot, Some(talk), about, message, &caller, Provider::call)
+        ask_knowing(store, talk.owner, talk.bot, Some(talk), &person, about, message, &caller, Provider::call)
     });
     outcome.ok()?["answer"].as_str().filter(|a| !a.trim().is_empty()).map(str::to_string)
 }
@@ -424,17 +433,18 @@ fn ask(
     caller: &Caller,
     send: impl Fn(Provider, &str, &Value) -> Result<Value, String>,
 ) -> Result<(Value, String), String> {
-    ask_knowing(store, owner, bot, talk, "", message, caller, send)
+    ask_knowing(store, owner, bot, talk, &caller.email, "", message, caller, send)
 }
 
-/// The same, with `about`: what the bot is told of who is asking, after its
-/// instructions.
+/// The same, with `person`, whose saved things the tools reach, and `about`:
+/// what the bot is told of who is asking, after its instructions.
 #[allow(clippy::too_many_arguments)]
 fn ask_knowing(
     store: &Mutex<Store>,
     owner: &str,
     bot: &str,
     talk: Option<Conversation>,
+    person: &str,
     about: &str,
     message: &str,
     caller: &Caller,
@@ -469,7 +479,7 @@ fn ask_knowing(
         |body| send(provider, &key, body),
         |tool, arguments| {
             let stored = lock().tool(owner, bot, tool)?;
-            run_tool(&stored, arguments, caller).map(|o| o.result)
+            run_tool(store, owner, person, &stored, arguments, caller).map(|o| o.result)
         },
     )?;
     // Providers refuse an empty message, so an empty answer is not kept.
@@ -507,12 +517,34 @@ fn emails(people: Vec<String>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// Run a stored tool in the sandbox, after checking the arguments.
-fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
+/// How often a tool is run again because someone else's call changed what is
+/// saved while it ran.
+const MAX_RERUNS: usize = 5;
+
+/// Run a stored tool in the sandbox, after checking the arguments, and keep
+/// what it saves for `person` and for everyone. The store is not locked while
+/// the tool runs.
+fn run_tool(
+    store: &Mutex<Store>,
+    owner: &str,
+    person: &str,
+    tool: &Tool,
+    arguments: &Value,
+    caller: &Caller,
+) -> Result<lua::Outcome, String> {
     check_arguments(&tool.params, arguments)?;
     let ctx = json!({ "bot": tool.bot, "tool": tool.name, "caller": caller.email });
     let source = tool.source.as_deref().unwrap_or_default();
-    lua::run(source, &ctx, arguments).map_err(|e| format!("tool {} failed: {e}", tool.name))
+    let failed = |e| format!("tool {} failed: {e}", tool.name);
+    let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
+    for _ in 0..=MAX_RERUNS {
+        let before = lock().saved(owner, &tool.bot, person)?;
+        let outcome = lua::run(source, &ctx, arguments, &before).map_err(failed)?;
+        if outcome.saved.is_empty() || lock().save(owner, &tool.bot, person, &before, &outcome.saved).map_err(failed)? {
+            return Ok(outcome);
+        }
+    }
+    Err(failed("too many others are saving at the same time, try again".into()))
 }
 
 /// Shaped like a model id of any provider, e.g. `claude-haiku-5-5` or
@@ -1043,7 +1075,7 @@ mod tests {
                 assert_eq!(body["system"], json!(system));
                 Ok(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "ok" }] }))
             };
-            ask_knowing(&s, "admin@example.org", "helper", None, about, "hi", &admin(), send).unwrap();
+            ask_knowing(&s, "admin@example.org", "helper", None, "admin@example.org", about, "hi", &admin(), send).unwrap();
         }
     }
 
@@ -1080,5 +1112,49 @@ mod tests {
         set(200).unwrap();
         assert_eq!(seen("f").len(), 11);
         assert!(set(201).is_err());
+    }
+
+    /// Counts its calls, for the person and for everyone.
+    const COUNT: &str = "function handler()
+        local function up(place) local n = (place.get('n') or 0) + 1 place.set('n', n) return n end
+        return { mine = up(mine), shared = up(shared) }
+    end";
+
+    #[test]
+    fn what_a_tool_saves_is_one_persons_or_everyones() {
+        let s = calculator();
+        define(&s, json!({ "name": "count", "source": COUNT })).unwrap();
+        let tool = s.lock().unwrap().tool("admin@example.org", "calculator", "count").unwrap();
+        let count = |person: &str| run_tool(&s, "admin@example.org", person, &tool, &json!({}), &admin()).unwrap().result;
+        assert_eq!(count("whatsapp:1"), json!({ "mine": 1, "shared": 1 }));
+        assert_eq!(count("whatsapp:1"), json!({ "mine": 2, "shared": 2 }));
+        assert_eq!(count("whatsapp:2"), json!({ "mine": 1, "shared": 3 }));
+        // A bot made again under the same name starts empty.
+        go(&s, "delete_bot", json!({ "bot": "calculator" })).unwrap();
+        go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
+        assert_eq!(count("whatsapp:1"), json!({ "mine": 1, "shared": 1 }));
+    }
+
+    #[test]
+    fn a_tool_that_fails_saves_nothing() {
+        let s = calculator();
+        define(&s, json!({ "source": "function handler() mine.set('a', 1) error('boom') end" })).unwrap();
+        assert!(go(&s, "test_tool", json!({ "bot": "calculator", "name": "t" })).is_err());
+        assert_eq!(s.lock().unwrap().saved("admin@example.org", "calculator", "admin@example.org").unwrap(), lua::Saved::default());
+    }
+
+    #[test]
+    fn calls_at_the_same_time_lose_nothing() {
+        let s = Arc::new(calculator());
+        define(&s, json!({ "name": "count", "source": COUNT })).unwrap();
+        let calls: Vec<_> = (0..3)
+            .map(|_| {
+                let s = s.clone();
+                thread::spawn(move || go(&s, "test_tool", json!({ "bot": "calculator", "name": "count" })).unwrap())
+            })
+            .collect();
+        calls.into_iter().for_each(|c| drop(c.join().unwrap()));
+        let last = go(&s, "test_tool", json!({ "bot": "calculator", "name": "count" })).unwrap();
+        assert_eq!(last["result"], json!({ "mine": 4, "shared": 4 }));
     }
 }

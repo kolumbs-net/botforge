@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::access::{Caller, Role};
 use crate::agent;
-use crate::data::{Field, Session};
+use crate::data::Session;
 use crate::lua;
 use crate::provider::Provider;
 use crate::store::{Conversation, Said, SignedIn, Store, Tool};
@@ -82,12 +82,15 @@ pub struct DefineTool {
     /// files, the operating system, the network, require or load. Each call has a fresh
     /// state, at most 16 MB of memory and 2 seconds.
     ///
-    /// To keep things between calls, use the user's database: db.query(sql, ...) runs one SQLite statement on the tables made with define_table and
-    /// returns a list of records, each a table by column name. Always pass values as ?, as in
+    /// To keep things between calls, use the user's database, a SQLite database that the tools of
+    /// all their bots share: db.query(sql, ...) runs one statement and returns a list of records,
+    /// each a table by column name. Tools make their own tables, for example with CREATE TABLE IF NOT
+    /// EXISTS before using them. Always pass values as ?, as in
     /// db.query("SELECT name, phone FROM contacts WHERE name LIKE ?", "%" .. params.name .. "%").
-    /// Joins work; INSERT, UPDATE and DELETE too, with RETURNING to get the records back. A call
-    /// that ends in an error changes nothing. A missing value is nil. LIKE and lower() know only
-    /// the letters a-z without accents.
+    /// A missing value is nil. RETURNING gives back what INSERT, UPDATE or DELETE changed. REFERENCES
+    /// is enforced. Each call is one transaction: if it ends in an error, it changes nothing. Not
+    /// possible: BEGIN and COMMIT, ATTACH, and most PRAGMAs. LIKE and lower() know only the letters
+    /// a-z without accents.
     pub source: String,
 }
 
@@ -159,23 +162,8 @@ pub struct AskBot {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct DefineTable {
-    /// The table's name: lowercase letters, digits and _, starting with a letter (at most 40)
-    pub name: String,
-    /// All its fields. Besides them every table has id, a number that SQLite gives each new record
-    pub fields: Vec<Field>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TableRef {
-    pub name: String,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct QueryTables {
-    /// One SQLite statement: SELECT (joins work), INSERT, UPDATE or DELETE
+pub struct QueryDatabase {
+    /// One SQLite statement
     pub sql: String,
     /// The values for each ? in it, in order: text, numbers, true, false or null
     #[serde(default)]
@@ -320,33 +308,8 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 Ok((json!({ "updated": bot, "remembers": a.messages }), format!("{} messages", a.messages)))
             })
         }
-        "define_table" => {
-            let a: DefineTable = parse(args)?;
-            let table = checked("name", a.name)?;
-            logged(store, caller, name, None, || {
-                if let Some(field) = a.fields.iter().find(|f| !valid_name(&f.name)) {
-                    checked("field", field.name.clone())?;
-                }
-                let database = lock().database(me);
-                Ok((json!({ "table": database.define(&table, &a.fields)? }), format!("table {table}")))
-            })
-        }
-        "list_tables" => {
-            let NoArgs {} = parse(args)?;
-            let database = lock().database(me);
-            Ok(json!({ "tables": database.tables()? }))
-        }
-        "delete_table" => {
-            let a: TableRef = parse(args)?;
-            let table = checked("name", a.name)?;
-            logged(store, caller, name, None, || {
-                let database = lock().database(me);
-                let records = database.delete(&table)?;
-                Ok((json!({ "deleted": table, "records": records }), format!("table {table} with {records} records")))
-            })
-        }
-        "query_tables" => {
-            let a: QueryTables = parse(args)?;
+        "query_database" => {
+            let a: QueryDatabase = parse(args)?;
             logged(store, caller, name, None, || {
                 let session = lock().database(me).session(Instant::now() + lua::TIME_LIMIT)?;
                 let records = session.query(&a.sql, &a.values)?;
@@ -1164,14 +1127,11 @@ mod tests {
         assert!(set(201).is_err());
     }
 
-    /// `calculator` with a tool that adds a contact and then fails if told to.
+    /// `calculator` with a tool that saves a contact, and fails after that if told to.
     fn with_contacts() -> Mutex<Store> {
         let s = calculator();
-        go(&s, "define_table", json!({ "name": "contacts", "fields": [
-            { "name": "name", "type": "text", "required": true }, { "name": "phone", "type": "text" }
-        ] }))
-        .unwrap();
         define(&s, json!({ "name": "save", "source": "function handler(ctx, p)
+            db.query('CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT)')
             db.query('INSERT INTO contacts (name, phone) VALUES (?, ?)', p.name, p.phone)
             if p.fail then error('boom') end
             return db.query('SELECT count(*) AS n FROM contacts')[1].n
@@ -1190,7 +1150,7 @@ mod tests {
         assert_eq!(save(&s, json!({ "name": "Anna", "phone": "+1" })), Ok(json!(1)));
         assert!(save(&s, json!({ "name": "Ben", "fail": true })).is_err());
         assert!(save(&s, json!({ "phone": "+3" })).unwrap_err().contains("contacts.name"));
-        let query = |sql: &str| go(&s, "query_tables", json!({ "sql": sql, "values": ["Anna"] })).unwrap()["records"].clone();
+        let query = |sql: &str| go(&s, "query_database", json!({ "sql": sql, "values": ["Anna"] })).unwrap()["records"].clone();
         assert_eq!(query("SELECT id, name, phone FROM contacts WHERE name >= ?"), json!([{ "id": 1, "name": "Anna", "phone": "+1" }]));
         // The tables are the user's, not the bot's.
         go(&s, "delete_bot", json!({ "bot": "calculator" })).unwrap();
@@ -1203,9 +1163,8 @@ mod tests {
         save(&s, json!({ "name": "Anna" })).unwrap();
         let other = user("other@example.org", Role::Admin);
         let args = |v: Value| v.as_object().unwrap().clone();
-        assert_eq!(call("list_tables", &args(json!({})), &other, &s).unwrap(), json!({ "tables": [] }));
         let sql = args(json!({ "sql": "SELECT name FROM contacts" }));
-        assert!(call("query_tables", &sql, &other, &s).unwrap_err().contains("no such table"));
+        assert!(call("query_database", &sql, &other, &s).unwrap_err().contains("no such table"));
     }
 
     #[test]

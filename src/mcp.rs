@@ -21,8 +21,10 @@ use crate::whatsapp::{self, Meta};
 const INSTRUCTIONS: &str = "botforge keeps bots on a home server, each user in their own space. A \
 bot is a name, instructions and tools; each tool is a Lua script that runs in a sandbox. Start \
 with list_bots. To give a bot a tool, write it with define_tool, then try it with test_tool \
-before relying on it. To let tools keep things, describe tables with define_table: the user has \
-one database, which the tools of all their bots share and which you can query with query_tables. ask_bot lets the bot itself answer: its model reads the message and \
+before relying on it. To let tools keep things, the user has one SQLite \
+database that the tools of all their bots share: tools reach it with db.query and make their own \
+tables, and you reach it with query_database. Whoever may use a bot can get at what its tools \
+give out. ask_bot lets the bot itself answer: its model reads the message and \
 uses its tools. That needs a model chosen with set_model and the user's API key \
 for that provider. The user adds keys on botforge's profile page, in a browser at this \
 server's address without /mcp. Never ask for a key in the chat. A bot is its owner's alone until \
@@ -74,14 +76,8 @@ const TOOLS: &[ToolDef] = &[
         Role::Admin, schema_for_type::<ops::SetModel>, false, false),
     def("set_memory", "Set how many earlier messages of a conversation a bot sees with each new one (10 unless changed). More lets it follow longer talks, and makes every answer cost more.",
         Role::Admin, schema_for_type::<ops::SetMemory>, false, false),
-    def("define_table", "Make a table in the user's database, for the tools of all their bots, or add fields to one. There is no further protection: whoever may use a bot (see set_access and set_whatsapp) can reach what its tools give out. To add fields, give the old ones unchanged and the new ones, which cannot be required.",
-        Role::Admin, schema_for_type::<ops::DefineTable>, false, false),
-    def("list_tables", "The tables of your database, with their fields and how many records each has.",
-        Role::Reader, schema_for_type::<ops::NoArgs>, true, false),
-    def("delete_table", "Delete a table and all its records. Cannot be undone.",
-        Role::Admin, schema_for_type::<ops::TableRef>, false, true),
-    def("query_tables", "Read or change the records of your tables with one SQL statement. What it changes cannot be undone.",
-        Role::Admin, schema_for_type::<ops::QueryTables>, false, true),
+    def("query_database", "Run one SQL statement on the user's database, plain SQLite that the tools of all their bots share: look at the tables (SELECT sql FROM sqlite_schema), read or change them. What it changes cannot be undone.",
+        Role::Admin, schema_for_type::<ops::QueryDatabase>, false, true),
     def("set_access", "Choose who may use a bot besides you: other signed-in users, anonymous visitors, or nobody (as every bot starts). Anonymous access puts the bot on the internet: anyone who knows its id can chat with it at the WebSocket address /bot/<id>/ws of this server. What you leave out stays as it is. Others can only ask the bot, by its id: they never get its instructions, tools or settings, though a bot may repeat its instructions when asked, so keep secrets out of them. Their questions are billed to your API key and show in your activity log.",
         Role::Admin, schema_for_type::<ops::SetAccess>, false, false),
     // Readers may ask bots shared with them; ops refuses them their own.

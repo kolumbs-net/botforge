@@ -326,8 +326,8 @@ pub(crate) mod tests {
             n.sort();
             n
         };
-        assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tables", "list_tools", "list_whatsapp"]);
-        assert_eq!(names(&admin).await.len(), 25);
+        assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tools", "list_whatsapp"]);
+        assert_eq!(names(&admin).await.len(), 22);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),

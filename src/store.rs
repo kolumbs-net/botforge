@@ -129,8 +129,6 @@ const MIGRATIONS: &[&str] = &[
        ts         INTEGER NOT NULL
      );
      CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
-    // 7: whether a bot's tools may use its owner's database (see `data`).
-    "ALTER TABLE bots ADD COLUMN database INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// One conversation: between a bot and one person, who may have several.
@@ -207,8 +205,6 @@ pub struct Bot {
     /// How many earlier messages of a conversation it sees.
     pub remembers: u32,
     pub access: Access,
-    /// Whether its tools may use the owner's database.
-    pub database: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -289,7 +285,7 @@ fn db_err(e: rusqlite::Error) -> String {
 }
 
 const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous, remembers, \
-     greeting, database";
+     greeting";
 
 const LINE: &str = "SELECT w.number_id, w.owner, w.phone, w.token_key, w.secret_key, w.verify, b.name, w.bot_id, w.anyone
      FROM whatsapp w LEFT JOIN bots b ON b.id = w.bot_id";
@@ -327,7 +323,6 @@ fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
         },
         remembers: r.get(10)?,
         greeting: r.get(11)?,
-        database: r.get(12)?,
     })
 }
 
@@ -518,18 +513,6 @@ impl Store {
             .execute(
                 "UPDATE bots SET remembers = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
                 params![owner, name, messages, now()],
-            )
-            .map_err(db_err)?;
-        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
-    }
-
-    /// Choose whether a bot's tools may use its owner's database.
-    pub fn set_database(&self, owner: &str, name: &str, allowed: bool) -> Result<(), String> {
-        let n = self
-            .conn
-            .execute(
-                "UPDATE bots SET database = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
-                params![owner, name, allowed, now()],
             )
             .map_err(db_err)?;
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }

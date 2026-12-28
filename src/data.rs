@@ -1,8 +1,8 @@
 //! The database of a user: tables they describe once, with real records that
 //! their bots' tools read and change in SQL. Each user has one, in a file of
-//! its own, so no query can reach what belongs to another user. Which bots may
-//! use it is the user's choice (`set_database`); inside it there are no
-//! further borders.
+//! its own, so no query can reach what belongs to another user. All their
+//! bots share it: only the user gives a bot tools, so a tool is the permission
+//! for what it does.
 //!
 //! SQL comes from tools and from the user's own Claude, and it works on
 //! records only: the tables themselves change through [`Database::define`] and

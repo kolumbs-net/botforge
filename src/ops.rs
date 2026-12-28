@@ -82,8 +82,7 @@ pub struct DefineTool {
     /// files, the operating system, the network, require or load. Each call has a fresh
     /// state, at most 16 MB of memory and 2 seconds.
     ///
-    /// To keep things between calls, use the user's database, if set_database allows it to this
-    /// bot: db.query(sql, ...) runs one SQLite statement on the tables made with define_table and
+    /// To keep things between calls, use the user's database: db.query(sql, ...) runs one SQLite statement on the tables made with define_table and
     /// returns a list of records, each a table by column name. Always pass values as ?, as in
     /// db.query("SELECT name, phone FROM contacts WHERE name LIKE ?", "%" .. params.name .. "%").
     /// Joins work; INSERT, UPDATE and DELETE too, with RETURNING to get the records back. A call
@@ -156,14 +155,6 @@ pub struct AskBot {
     /// messages, as many as set with set_memory. Without one the message stands alone and is not remembered.
     #[serde(default)]
     pub conversation: Option<String>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SetDatabase {
-    pub bot: String,
-    /// Whether the bot's tools may read and change your tables
-    pub allowed: bool,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -327,15 +318,6 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 }
                 lock().set_memory(me, &bot, a.messages)?;
                 Ok((json!({ "updated": bot, "remembers": a.messages }), format!("{} messages", a.messages)))
-            })
-        }
-        "set_database" => {
-            let a: SetDatabase = parse(args)?;
-            let bot = checked("bot", a.bot)?;
-            logged(store, caller, name, Some(&bot), || {
-                lock().set_database(me, &bot, a.allowed)?;
-                let detail = if a.allowed { "allowed" } else { "not allowed" };
-                Ok((json!({ "updated": bot, "database": a.allowed }), detail.into()))
             })
         }
         "define_table" => {
@@ -594,18 +576,14 @@ fn emails(people: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 /// Run a stored tool of `owner` in the sandbox, after checking the arguments.
-/// If its bot may use the owner's database, everything the tool changes there
-/// is kept together when it succeeds, and nothing when it fails. The store is
-/// not locked while the tool runs.
+/// Everything it changes in the owner's database is kept together when it
+/// succeeds, and nothing when it fails. The store is not locked while it runs.
 fn run_tool(store: &Mutex<Store>, owner: &str, tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
     check_arguments(&tool.params, arguments)?;
     let ctx = json!({ "bot": tool.bot, "tool": tool.name, "caller": caller.email });
     let source = tool.source.as_deref().unwrap_or_default();
     let failed = |e| format!("tool {} failed: {e}", tool.name);
-    let (allowed, database) = {
-        let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        (store.bot(owner, &tool.bot)?.database, store.database(owner))
-    };
+    let database = store.lock().unwrap_or_else(|e| e.into_inner()).database(owner);
     let deadline = Instant::now() + lua::TIME_LIMIT;
     let mut session = None;
     let mut query = |sql: &str, values: &[Value]| {
@@ -614,7 +592,7 @@ fn run_tool(store: &Mutex<Store>, owner: &str, tool: &Tool, arguments: &Value, c
         }
         session.as_ref().map_or(Ok(Value::Null), |s| s.query(sql, values))
     };
-    let outcome = lua::run(source, &ctx, arguments, if allowed { Some(&mut query) } else { None }).map_err(failed)?;
+    let outcome = lua::run(source, &ctx, arguments, Some(&mut query)).map_err(failed)?;
     session.map_or(Ok(()), Session::commit).map_err(failed)?;
     Ok(outcome)
 }
@@ -1187,7 +1165,7 @@ mod tests {
     }
 
     /// `calculator` with a tool that adds a contact and then fails if told to.
-    fn with_contacts(allowed: bool) -> Mutex<Store> {
+    fn with_contacts() -> Mutex<Store> {
         let s = calculator();
         go(&s, "define_table", json!({ "name": "contacts", "fields": [
             { "name": "name", "type": "text", "required": true }, { "name": "phone", "type": "text" }
@@ -1199,9 +1177,6 @@ mod tests {
             return db.query('SELECT count(*) AS n FROM contacts')[1].n
         end" }))
         .unwrap();
-        if allowed {
-            go(&s, "set_database", json!({ "bot": "calculator", "allowed": true })).unwrap();
-        }
         s
     }
 
@@ -1211,7 +1186,7 @@ mod tests {
 
     #[test]
     fn tools_and_the_owner_work_with_the_same_records() {
-        let s = with_contacts(true);
+        let s = with_contacts();
         assert_eq!(save(&s, json!({ "name": "Anna", "phone": "+1" })), Ok(json!(1)));
         assert!(save(&s, json!({ "name": "Ben", "fail": true })).is_err());
         assert!(save(&s, json!({ "phone": "+3" })).unwrap_err().contains("contacts.name"));
@@ -1223,18 +1198,8 @@ mod tests {
     }
 
     #[test]
-    fn only_bots_that_are_allowed_reach_the_database() {
-        let s = with_contacts(false);
-        assert!(save(&s, json!({ "name": "Anna" })).unwrap_err().contains("set_database"));
-        go(&s, "set_database", json!({ "bot": "calculator", "allowed": true })).unwrap();
-        assert!(save(&s, json!({ "name": "Anna" })).is_ok());
-        go(&s, "set_database", json!({ "bot": "calculator", "allowed": false })).unwrap();
-        assert!(save(&s, json!({ "name": "Ben" })).is_err());
-    }
-
-    #[test]
     fn users_never_reach_each_others_tables() {
-        let s = with_contacts(true);
+        let s = with_contacts();
         save(&s, json!({ "name": "Anna" })).unwrap();
         let other = user("other@example.org", Role::Admin);
         let args = |v: Value| v.as_object().unwrap().clone();
@@ -1245,7 +1210,7 @@ mod tests {
 
     #[test]
     fn tools_that_run_at_the_same_time_lose_nothing() {
-        let s = Arc::new(with_contacts(true));
+        let s = Arc::new(with_contacts());
         let calls: Vec<_> = (0..8)
             .map(|i| {
                 let s = s.clone();

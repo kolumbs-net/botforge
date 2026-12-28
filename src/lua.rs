@@ -315,7 +315,7 @@ fn converse(from_child: libc::c_int, to_child: libc::c_int, deadline: Instant, d
         };
         let answer = match db {
             Some(db) => db(sql, said["params"].as_array().map_or(&[], Vec::as_slice)),
-            None => Err("this bot may not use the database: its owner can allow it with set_database".into()),
+            None => Err("the database can be used only inside handler".into()),
         };
         // If the child is gone, the next read tells.
         write_all(to_child, format!("{}\n", message(answer)).as_bytes());
@@ -559,8 +559,9 @@ mod tests {
     }
 
     #[test]
-    fn without_a_database_queries_are_refused() {
-        assert!(run_src("return db.query('SELECT 1')").unwrap_err().contains("set_database"));
+    fn queries_belong_in_the_handler() {
+        let src = "db.query('SELECT 1') function handler() end";
+        assert!(check(src).unwrap_err().contains("only inside handler"));
         assert!(run_src("return db.query('SELECT ?', {})").unwrap_err().contains("cannot be a table"));
     }
 }

@@ -6,11 +6,12 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::data::Database;
 use crate::keys::Vault;
-use crate::lua::{Change, Saved};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS bots (
@@ -128,21 +129,9 @@ const MIGRATIONS: &[&str] = &[
        ts         INTEGER NOT NULL
      );
      CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
-    // 7: what a bot's tools save. `person` is whose it is; `value` is JSON.
-    "CREATE TABLE saved (
-       owner  TEXT NOT NULL,
-       bot    TEXT NOT NULL,
-       person TEXT NOT NULL,
-       key    TEXT NOT NULL,
-       value  TEXT NOT NULL,
-       PRIMARY KEY (owner, bot, person, key),
-       FOREIGN KEY (owner, bot) REFERENCES bots(owner, name) ON DELETE CASCADE
-     )",
+    // 7: whether a bot's tools may use its owner's database (see `data`).
+    "ALTER TABLE bots ADD COLUMN database INTEGER NOT NULL DEFAULT 0",
 ];
-
-/// The most all of a bot's tools may have saved, for everyone together, so
-/// that a bot open to strangers cannot fill the disk.
-const MAX_SAVED_BY_BOT: i64 = 50 * 1024 * 1024;
 
 /// One conversation: between a bot and one person, who may have several.
 #[derive(Clone, Copy)]
@@ -218,6 +207,8 @@ pub struct Bot {
     /// How many earlier messages of a conversation it sees.
     pub remembers: u32,
     pub access: Access,
+    /// Whether its tools may use the owner's database.
+    pub database: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -276,6 +267,17 @@ pub struct KeyInfo {
 pub struct Store {
     conn: Connection,
     vault: Option<Vault>,
+    /// The folder with the users' own databases.
+    databases: PathBuf,
+}
+
+/// Databases that belong to a store in memory are as temporary as it is.
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.conn.path().is_none_or(str::is_empty) {
+            let _ = std::fs::remove_dir_all(&self.databases);
+        }
+    }
 }
 
 fn now() -> String {
@@ -287,7 +289,7 @@ fn db_err(e: rusqlite::Error) -> String {
 }
 
 const BOT_COLUMNS: &str = "name, instructions, provider, model, key_name, created_at, updated_at, id, signed_in, anonymous, remembers, \
-     greeting";
+     greeting, database";
 
 const LINE: &str = "SELECT w.number_id, w.owner, w.phone, w.token_key, w.secret_key, w.verify, b.name, w.bot_id, w.anyone
      FROM whatsapp w LEFT JOIN bots b ON b.id = w.bot_id";
@@ -325,6 +327,7 @@ fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
         },
         remembers: r.get(10)?,
         greeting: r.get(11)?,
+        database: r.get(12)?,
     })
 }
 
@@ -347,7 +350,21 @@ impl Store {
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
         migrate(&conn)?;
-        Ok(Self { conn, vault: None })
+        let databases = if path == ":memory:" {
+            let id: String = conn.query_row("SELECT lower(hex(randomblob(8)))", [], |r| r.get(0)).map_err(db_err)?;
+            std::env::temp_dir().join(format!("botforge-{id}"))
+        } else {
+            PathBuf::from(format!("{path}-users"))
+        };
+        Ok(Self { conn, vault: None, databases })
+    }
+
+    /// The database of a user. The file's name is a hash, as an email address
+    /// can hold characters that a file name cannot.
+    pub fn database(&self, owner: &str) -> Database {
+        let hash = ring::digest::digest(&ring::digest::SHA256, owner.as_bytes());
+        let name: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Database::at(self.databases.join(format!("{name}.db")))
     }
 
     /// The master key that seals API keys; without one, keys cannot be stored.
@@ -506,6 +523,18 @@ impl Store {
         if n == 0 { Err(no_bot(name)) } else { Ok(()) }
     }
 
+    /// Choose whether a bot's tools may use its owner's database.
+    pub fn set_database(&self, owner: &str, name: &str, allowed: bool) -> Result<(), String> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE bots SET database = ?3, updated_at = ?4 WHERE owner = ?1 AND name = ?2",
+                params![owner, name, allowed, now()],
+            )
+            .map_err(db_err)?;
+        if n == 0 { Err(no_bot(name)) } else { Ok(()) }
+    }
+
     pub fn set_greeting(&self, owner: &str, name: &str, greeting: &str) -> Result<(), String> {
         let n = self
             .conn
@@ -639,54 +668,6 @@ impl Store {
             .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)
-    }
-
-    /// What a bot's tools have saved for `person`.
-    pub fn saved(&self, owner: &str, bot: &str, person: &str) -> Result<Saved, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT key, value FROM saved WHERE owner = ?1 AND bot = ?2 AND person = ?3")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![owner, bot, person], |r| Ok((r.get(0)?, parse_params(&r.get::<_, String>(1)?))))
-            .map_err(db_err)?;
-        rows.collect::<Result<_, _>>().map_err(db_err)
-    }
-
-    /// Keep what a tool changed, all of it or nothing. False, and nothing
-    /// kept, if what is saved is no longer `before`, which the tool worked from.
-    pub fn save(&self, owner: &str, bot: &str, person: &str, before: &Saved, changes: &[Change]) -> Result<bool, String> {
-        if self.saved(owner, bot, person)? != *before {
-            return Ok(false);
-        }
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        for change in changes {
-            match &change.value {
-                Some(value) => tx.execute(
-                    "INSERT OR REPLACE INTO saved (owner, bot, person, key, value) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![owner, bot, person, change.key, value.to_string()],
-                ),
-                None => tx.execute(
-                    "DELETE FROM saved WHERE owner = ?1 AND bot = ?2 AND person = ?3 AND key = ?4",
-                    params![owner, bot, person, change.key],
-                ),
-            }
-            .map_err(db_err)?;
-        }
-        if changes.iter().any(|c| c.value.is_some()) {
-            let size: i64 = tx
-                .query_row(
-                    "SELECT total(octet_length(key) + octet_length(value)) FROM saved WHERE owner = ?1 AND bot = ?2",
-                    params![owner, bot],
-                    |r| r.get::<_, f64>(0).map(|n| n as i64),
-                )
-                .map_err(db_err)?;
-            if size > MAX_SAVED_BY_BOT {
-                return Err(format!("this bot has no room to save more: at most {MAX_SAVED_BY_BOT} bytes"));
-            }
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(true)
     }
 
     /// The owner and name of the bot with this id, if the signed-in user

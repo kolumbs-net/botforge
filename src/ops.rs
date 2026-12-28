@@ -5,6 +5,7 @@
 //! Schema from the same structs, so what is advertised is what is parsed.
 
 use std::sync::Mutex;
+use std::time::Instant;
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -13,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::access::{Caller, Role};
 use crate::agent;
+use crate::data::{Field, Session};
 use crate::lua;
 use crate::provider::Provider;
 use crate::store::{Conversation, Said, SignedIn, Store, Tool};
@@ -80,12 +82,13 @@ pub struct DefineTool {
     /// files, the operating system, the network, require or load. Each call has a fresh
     /// state, at most 16 MB of memory and 2 seconds.
     ///
-    /// To keep something between calls, save it in mine. It belongs to the person the bot is talking
-    /// with, and no other person's call can reach it: mine.set(key, value) with a string key of at
-    /// most 200 bytes and any value that fits JSON; mine.get(key), nil if there is none;
-    /// mine.delete(key); and mine.keys(prefix), a sorted list of the keys that start with prefix, or
-    /// of all. It holds 1 MB for each person. A call that ends in an error saves nothing. All tools
-    /// of a bot see the same.
+    /// To keep things between calls, use the user's database, if set_database allows it to this
+    /// bot: db.query(sql, ...) runs one SQLite statement on the tables made with define_table and
+    /// returns a list of records, each a table by column name. Always pass values as ?, as in
+    /// db.query("SELECT name, phone FROM contacts WHERE name LIKE ?", "%" .. params.name .. "%").
+    /// Joins work; INSERT, UPDATE and DELETE too, with RETURNING to get the records back. A call
+    /// that ends in an error changes nothing. A missing value is nil. LIKE and lower() know only
+    /// the letters a-z without accents.
     pub source: String,
 }
 
@@ -153,6 +156,39 @@ pub struct AskBot {
     /// messages, as many as set with set_memory. Without one the message stands alone and is not remembered.
     #[serde(default)]
     pub conversation: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetDatabase {
+    pub bot: String,
+    /// Whether the bot's tools may read and change your tables
+    pub allowed: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefineTable {
+    /// The table's name: lowercase letters, digits and _, starting with a letter (at most 40)
+    pub name: String,
+    /// All its fields. Besides them every table has id, a number that SQLite gives each new record
+    pub fields: Vec<Field>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TableRef {
+    pub name: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryTables {
+    /// One SQLite statement: SELECT (joins work), INSERT, UPDATE or DELETE
+    pub sql: String,
+    /// The values for each ? in it, in order: text, numbers, true, false or null
+    #[serde(default)]
+    pub values: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -263,7 +299,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             logged(store, caller, name, Some(&bot), || {
                 let stored = lock().tool(me, &bot, &tool)?;
                 // The lock is not held while the tool runs.
-                let outcome = run_tool(store, me, me, &stored, &arguments, caller)?;
+                let outcome = run_tool(store, me, &stored, &arguments, caller)?;
                 let detail = format!("tool {tool}({arguments}) → {}", outcome.result);
                 Ok((serde_json::to_value(outcome).map_err(|e| e.to_string())?, detail))
             })
@@ -291,6 +327,49 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 }
                 lock().set_memory(me, &bot, a.messages)?;
                 Ok((json!({ "updated": bot, "remembers": a.messages }), format!("{} messages", a.messages)))
+            })
+        }
+        "set_database" => {
+            let a: SetDatabase = parse(args)?;
+            let bot = checked("bot", a.bot)?;
+            logged(store, caller, name, Some(&bot), || {
+                lock().set_database(me, &bot, a.allowed)?;
+                let detail = if a.allowed { "allowed" } else { "not allowed" };
+                Ok((json!({ "updated": bot, "database": a.allowed }), detail.into()))
+            })
+        }
+        "define_table" => {
+            let a: DefineTable = parse(args)?;
+            let table = checked("name", a.name)?;
+            logged(store, caller, name, None, || {
+                if let Some(field) = a.fields.iter().find(|f| !valid_name(&f.name)) {
+                    checked("field", field.name.clone())?;
+                }
+                let database = lock().database(me);
+                Ok((json!({ "table": database.define(&table, &a.fields)? }), format!("table {table}")))
+            })
+        }
+        "list_tables" => {
+            let NoArgs {} = parse(args)?;
+            let database = lock().database(me);
+            Ok(json!({ "tables": database.tables()? }))
+        }
+        "delete_table" => {
+            let a: TableRef = parse(args)?;
+            let table = checked("name", a.name)?;
+            logged(store, caller, name, None, || {
+                let database = lock().database(me);
+                let records = database.delete(&table)?;
+                Ok((json!({ "deleted": table, "records": records }), format!("table {table} with {records} records")))
+            })
+        }
+        "query_tables" => {
+            let a: QueryTables = parse(args)?;
+            logged(store, caller, name, None, || {
+                let session = lock().database(me).session(Instant::now() + lua::TIME_LIMIT)?;
+                let records = session.query(&a.sql, &a.values)?;
+                session.commit()?;
+                Ok((json!({ "records": records }), a.sql.clone()))
             })
         }
         "set_access" => {
@@ -413,10 +492,8 @@ pub fn answer_guest(
     message: &str,
 ) -> Option<String> {
     let caller = Caller { email: guest.into(), role: Role::Reader };
-    // `guest` may be one word for all of them; the conversation is one person's.
-    let person = format!("{}:{}", talk.talker, talk.name);
     let outcome = logged_for(store, talk.owner, &caller, op, Some(talk.bot), || {
-        ask_knowing(store, talk.owner, talk.bot, Some(talk), &person, about, message, &caller, Provider::call)
+        ask_knowing(store, talk.owner, talk.bot, Some(talk), about, message, &caller, Provider::call)
     });
     outcome.ok()?["answer"].as_str().filter(|a| !a.trim().is_empty()).map(str::to_string)
 }
@@ -433,18 +510,17 @@ fn ask(
     caller: &Caller,
     send: impl Fn(Provider, &str, &Value) -> Result<Value, String>,
 ) -> Result<(Value, String), String> {
-    ask_knowing(store, owner, bot, talk, &caller.email, "", message, caller, send)
+    ask_knowing(store, owner, bot, talk, "", message, caller, send)
 }
 
-/// The same, with `person`, whose saved things the tools reach, and `about`:
-/// what the bot is told of who is asking, after its instructions.
+/// The same, with `about`: what the bot is told of who is asking, after its
+/// instructions.
 #[allow(clippy::too_many_arguments)]
 fn ask_knowing(
     store: &Mutex<Store>,
     owner: &str,
     bot: &str,
     talk: Option<Conversation>,
-    person: &str,
     about: &str,
     message: &str,
     caller: &Caller,
@@ -479,7 +555,7 @@ fn ask_knowing(
         |body| send(provider, &key, body),
         |tool, arguments| {
             let stored = lock().tool(owner, bot, tool)?;
-            run_tool(store, owner, person, &stored, arguments, caller).map(|o| o.result)
+            run_tool(store, owner, &stored, arguments, caller).map(|o| o.result)
         },
     )?;
     // Providers refuse an empty message, so an empty answer is not kept.
@@ -517,33 +593,30 @@ fn emails(people: Vec<String>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// How often a tool is run again because another call changed what is saved
-/// for the same person while it ran.
-const MAX_RERUNS: usize = 5;
-
-/// Run a stored tool in the sandbox, after checking the arguments, and keep
-/// what it saves for `person`. The store is not locked while the tool runs.
-fn run_tool(
-    store: &Mutex<Store>,
-    owner: &str,
-    person: &str,
-    tool: &Tool,
-    arguments: &Value,
-    caller: &Caller,
-) -> Result<lua::Outcome, String> {
+/// Run a stored tool of `owner` in the sandbox, after checking the arguments.
+/// If its bot may use the owner's database, everything the tool changes there
+/// is kept together when it succeeds, and nothing when it fails. The store is
+/// not locked while the tool runs.
+fn run_tool(store: &Mutex<Store>, owner: &str, tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
     check_arguments(&tool.params, arguments)?;
     let ctx = json!({ "bot": tool.bot, "tool": tool.name, "caller": caller.email });
     let source = tool.source.as_deref().unwrap_or_default();
     let failed = |e| format!("tool {} failed: {e}", tool.name);
-    let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
-    for _ in 0..=MAX_RERUNS {
-        let before = lock().saved(owner, &tool.bot, person)?;
-        let outcome = lua::run(source, &ctx, arguments, &before).map_err(failed)?;
-        if outcome.saved.is_empty() || lock().save(owner, &tool.bot, person, &before, &outcome.saved).map_err(failed)? {
-            return Ok(outcome);
+    let (allowed, database) = {
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        (store.bot(owner, &tool.bot)?.database, store.database(owner))
+    };
+    let deadline = Instant::now() + lua::TIME_LIMIT;
+    let mut session = None;
+    let mut query = |sql: &str, values: &[Value]| {
+        if session.is_none() {
+            session = Some(database.session(deadline)?);
         }
-    }
-    Err(failed("too many calls are saving at the same time, try again".into()))
+        session.as_ref().map_or(Ok(Value::Null), |s| s.query(sql, values))
+    };
+    let outcome = lua::run(source, &ctx, arguments, if allowed { Some(&mut query) } else { None }).map_err(failed)?;
+    session.map_or(Ok(()), Session::commit).map_err(failed)?;
+    Ok(outcome)
 }
 
 /// Shaped like a model id of any provider, e.g. `claude-haiku-5-5` or
@@ -668,7 +741,7 @@ mod tests {
     use crate::access::Role;
     use std::sync::Arc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const ADD: &str = "function handler(ctx, params) return params.a + params.b end";
 
@@ -1074,7 +1147,7 @@ mod tests {
                 assert_eq!(body["system"], json!(system));
                 Ok(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "ok" }] }))
             };
-            ask_knowing(&s, "admin@example.org", "helper", None, "admin@example.org", about, "hi", &admin(), send).unwrap();
+            ask_knowing(&s, "admin@example.org", "helper", None, about, "hi", &admin(), send).unwrap();
         }
     }
 
@@ -1113,44 +1186,73 @@ mod tests {
         assert!(set(201).is_err());
     }
 
-    /// Counts its calls for each person.
-    const COUNT: &str = "function handler() local n = (mine.get('n') or 0) + 1 mine.set('n', n) return n end";
+    /// `calculator` with a tool that adds a contact and then fails if told to.
+    fn with_contacts(allowed: bool) -> Mutex<Store> {
+        let s = calculator();
+        go(&s, "define_table", json!({ "name": "contacts", "fields": [
+            { "name": "name", "type": "text", "required": true }, { "name": "phone", "type": "text" }
+        ] }))
+        .unwrap();
+        define(&s, json!({ "name": "save", "source": "function handler(ctx, p)
+            db.query('INSERT INTO contacts (name, phone) VALUES (?, ?)', p.name, p.phone)
+            if p.fail then error('boom') end
+            return db.query('SELECT count(*) AS n FROM contacts')[1].n
+        end" }))
+        .unwrap();
+        if allowed {
+            go(&s, "set_database", json!({ "bot": "calculator", "allowed": true })).unwrap();
+        }
+        s
+    }
+
+    fn save(s: &Mutex<Store>, arguments: Value) -> Result<Value, String> {
+        go(s, "test_tool", json!({ "bot": "calculator", "name": "save", "arguments": arguments })).map(|v| v["result"].clone())
+    }
 
     #[test]
-    fn what_a_tool_saves_is_one_persons_and_goes_with_its_bot() {
-        let s = calculator();
-        define(&s, json!({ "name": "count", "source": COUNT })).unwrap();
-        let tool = s.lock().unwrap().tool("admin@example.org", "calculator", "count").unwrap();
-        let count = |person: &str| run_tool(&s, "admin@example.org", person, &tool, &json!({}), &admin()).unwrap().result;
-        assert_eq!(count("whatsapp:1"), json!(1));
-        assert_eq!(count("whatsapp:1"), json!(2));
-        assert_eq!(count("whatsapp:2"), json!(1));
-        // A bot made again under the same name starts empty.
+    fn tools_and_the_owner_work_with_the_same_records() {
+        let s = with_contacts(true);
+        assert_eq!(save(&s, json!({ "name": "Anna", "phone": "+1" })), Ok(json!(1)));
+        assert!(save(&s, json!({ "name": "Ben", "fail": true })).is_err());
+        assert!(save(&s, json!({ "phone": "+3" })).unwrap_err().contains("contacts.name"));
+        let query = |sql: &str| go(&s, "query_tables", json!({ "sql": sql, "values": ["Anna"] })).unwrap()["records"].clone();
+        assert_eq!(query("SELECT id, name, phone FROM contacts WHERE name >= ?"), json!([{ "id": 1, "name": "Anna", "phone": "+1" }]));
+        // The tables are the user's, not the bot's.
         go(&s, "delete_bot", json!({ "bot": "calculator" })).unwrap();
-        go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
-        assert_eq!(count("whatsapp:1"), json!(1));
+        assert_eq!(query("DELETE FROM contacts WHERE name = ? RETURNING phone"), json!([{ "phone": "+1" }]));
     }
 
     #[test]
-    fn a_tool_that_fails_saves_nothing() {
-        let s = calculator();
-        define(&s, json!({ "source": "function handler() mine.set('a', 1) error('boom') end" })).unwrap();
-        assert!(go(&s, "test_tool", json!({ "bot": "calculator", "name": "t" })).is_err());
-        assert_eq!(s.lock().unwrap().saved("admin@example.org", "calculator", "admin@example.org").unwrap(), lua::Saved::default());
+    fn only_bots_that_are_allowed_reach_the_database() {
+        let s = with_contacts(false);
+        assert!(save(&s, json!({ "name": "Anna" })).unwrap_err().contains("set_database"));
+        go(&s, "set_database", json!({ "bot": "calculator", "allowed": true })).unwrap();
+        assert!(save(&s, json!({ "name": "Anna" })).is_ok());
+        go(&s, "set_database", json!({ "bot": "calculator", "allowed": false })).unwrap();
+        assert!(save(&s, json!({ "name": "Ben" })).is_err());
     }
 
     #[test]
-    fn calls_at_the_same_time_lose_nothing() {
-        let s = Arc::new(calculator());
-        define(&s, json!({ "name": "count", "source": COUNT })).unwrap();
-        let calls: Vec<_> = (0..3)
-            .map(|_| {
+    fn users_never_reach_each_others_tables() {
+        let s = with_contacts(true);
+        save(&s, json!({ "name": "Anna" })).unwrap();
+        let other = user("other@example.org", Role::Admin);
+        let args = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(call("list_tables", &args(json!({})), &other, &s).unwrap(), json!({ "tables": [] }));
+        let sql = args(json!({ "sql": "SELECT name FROM contacts" }));
+        assert!(call("query_tables", &sql, &other, &s).unwrap_err().contains("no such table"));
+    }
+
+    #[test]
+    fn tools_that_run_at_the_same_time_lose_nothing() {
+        let s = Arc::new(with_contacts(true));
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
                 let s = s.clone();
-                thread::spawn(move || go(&s, "test_tool", json!({ "bot": "calculator", "name": "count" })).unwrap())
+                thread::spawn(move || save(&s, json!({ "name": format!("p{i}") })).unwrap())
             })
             .collect();
         calls.into_iter().for_each(|c| drop(c.join().unwrap()));
-        let last = go(&s, "test_tool", json!({ "bot": "calculator", "name": "count" })).unwrap();
-        assert_eq!(last["result"], json!(4));
+        assert_eq!(save(&s, json!({ "name": "last" })), Ok(json!(9)));
     }
 }

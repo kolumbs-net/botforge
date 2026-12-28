@@ -3,6 +3,7 @@
 mod access;
 mod agent;
 mod chat;
+mod data;
 mod keys;
 mod lua;
 mod mcp;
@@ -325,8 +326,8 @@ pub(crate) mod tests {
             n.sort();
             n
         };
-        assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tools", "list_whatsapp"]);
-        assert_eq!(names(&admin).await.len(), 21);
+        assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tables", "list_tools", "list_whatsapp"]);
+        assert_eq!(names(&admin).await.len(), 26);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),

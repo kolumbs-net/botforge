@@ -1,41 +1,24 @@
 //! The tool sandbox. Every run gets a fresh Lua state that holds only the safe
 //! parts of the standard library (table, string, math, utf8) and the functions
 //! botforge grants: no files, no operating system, no network, no loading of
-//! other code. Memory and running time are capped.
-//!
-//! A tool can save things in `mine`, for the person the bot talks with. It
-//! works on a copy, and its changes come back with the result: a tool that
-//! fails saves nothing, and running it again has no other effect.
+//! other code. Memory and running time are capped. The one way out is
+//! `db.query`: botforge runs the statement and sends the records back, so the
+//! sandbox itself never opens the database.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
 use mlua::serde::SerializeOptions;
-use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Table, Value as LuaValue, VmState};
-use serde::{Deserialize, Serialize};
+use mlua::{Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value as LuaValue, VmState};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 pub const MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 pub const TIME_LIMIT: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_LINES: usize = 100;
 const MAX_LINE: usize = 1000;
-const MAX_SAVED_KEY: usize = 200;
-/// The most that may be saved for one person: the bytes of the keys and of
-/// the values as JSON.
-const MAX_SAVED: usize = 1024 * 1024;
-
-/// What a bot's tools have saved for one person; nobody else's call sees it.
-pub type Saved = BTreeMap<String, Value>;
-
-/// One thing a tool saved, or deleted if there is no value.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Change {
-    pub key: String,
-    pub value: Option<Value>,
-}
 
 /// What a tool call produced.
 #[derive(Debug, Serialize)]
@@ -44,86 +27,16 @@ pub struct Outcome {
     /// Lines the tool printed with `print`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub output: Vec<String>,
-    /// What the tool saved or deleted, each key once.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub saved: Vec<Change>,
     pub duration_ms: u128,
 }
 
 struct Sandbox {
     lua: Lua,
     output: Rc<RefCell<Vec<String>>>,
-    mine: Rc<RefCell<Shelf>>,
-}
-
-/// The working copy behind `mine`.
-struct Shelf {
-    now: Saved,
-    size: usize,
-    changes: BTreeMap<String, Option<Value>>,
-}
-
-fn saved_size(key: &str, value: &Value) -> usize {
-    key.len() + value.to_string().len()
-}
-
-impl Shelf {
-    fn new(now: &Saved) -> Self {
-        let size = now.iter().map(|(k, v)| saved_size(k, v)).sum();
-        Self { now: now.clone(), size, changes: BTreeMap::new() }
-    }
-
-    fn put(&mut self, key: String, value: Option<Value>) -> Result<(), String> {
-        if key.is_empty() || key.len() > MAX_SAVED_KEY {
-            return Err(format!("a key must be 1 to {MAX_SAVED_KEY} bytes"));
-        }
-        let before = self.now.get(&key).map_or(0, |v| saved_size(&key, v));
-        let after = value.as_ref().map_or(0, |v| saved_size(&key, v));
-        let size = self.size - before + after;
-        if after > before && size > MAX_SAVED {
-            return Err(format!("no room to save {key}: at most {MAX_SAVED} bytes"));
-        }
-        self.size = size;
-        match &value {
-            Some(v) => self.now.insert(key.clone(), v.clone()),
-            None => self.now.remove(&key),
-        };
-        self.changes.insert(key, value);
-        Ok(())
-    }
-
-    fn changes(&self) -> Vec<Change> {
-        self.changes.iter().map(|(key, value)| Change { key: key.clone(), value: value.clone() }).collect()
-    }
-}
-
-/// The table a tool sees as `mine`.
-fn shelf_table(lua: &Lua, shelf: &Rc<RefCell<Shelf>>) -> mlua::Result<Table> {
-    let table = lua.create_table()?;
-    let s = shelf.clone();
-    table.set("get", lua.create_function(move |lua, key: String| {
-        s.borrow().now.get(&key).map_or(Ok(LuaValue::Nil), |v| to_lua(lua, v).map_err(mlua::Error::runtime))
-    })?)?;
-    let s = shelf.clone();
-    table.set("set", lua.create_function(move |lua, (key, value): (String, LuaValue)| {
-        let value = match value {
-            LuaValue::Nil => None,
-            v => Some(lua.from_value(v).map_err(|e| mlua::Error::runtime(format!("cannot save {key}: {}", describe(e))))?),
-        };
-        s.borrow_mut().put(key, value).map_err(mlua::Error::runtime)
-    })?)?;
-    let s = shelf.clone();
-    table.set("delete", lua.create_function(move |_, key: String| s.borrow_mut().put(key, None).map_err(mlua::Error::runtime))?)?;
-    let s = shelf.clone();
-    table.set("keys", lua.create_function(move |_, prefix: Option<String>| {
-        let prefix = prefix.unwrap_or_default();
-        Ok(s.borrow().now.keys().filter(|k| k.starts_with(&prefix)).cloned().collect::<Vec<_>>())
-    })?)?;
-    Ok(table)
 }
 
 impl Sandbox {
-    fn new(time_limit: Duration, saved: &Saved) -> Result<Self, String> {
+    fn new(time_limit: Duration, line: Line) -> Result<Self, String> {
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(describe)?;
         lua.set_memory_limit(MEMORY_LIMIT).map_err(describe)?;
@@ -152,8 +65,14 @@ impl Sandbox {
             .map_err(describe)?;
         globals.set("print", print).map_err(describe)?;
 
-        let mine = Rc::new(RefCell::new(Shelf::new(saved)));
-        shelf_table(&lua, &mine).and_then(|t| globals.set("mine", t)).map_err(describe)?;
+        let query = lua
+            .create_function(move |lua, (sql, params): (String, mlua::Variadic<LuaValue>)| {
+                let params = params.iter().map(plain).collect::<Result<Vec<_>, _>>().map_err(mlua::Error::runtime)?;
+                let records = line.query(&sql, &params).map_err(mlua::Error::runtime)?;
+                to_lua(lua, &records).map_err(mlua::Error::runtime)
+            })
+            .map_err(describe)?;
+        lua.create_table().and_then(|db| db.set("query", query).and_then(|()| globals.set("db", db))).map_err(describe)?;
 
         let deadline = Instant::now() + time_limit;
         lua.set_hook(HookTriggers::default().every_nth_instruction(1000), move |_, _| {
@@ -165,7 +84,7 @@ impl Sandbox {
         })
         .map_err(describe)?;
 
-        Ok(Self { lua, output, mine })
+        Ok(Self { lua, output })
     }
 
     /// Run the tool's top level and return its `handler`.
@@ -186,19 +105,19 @@ impl Sandbox {
 
 /// Check that `source` loads and defines `handler`, without calling it.
 pub fn check(source: &str) -> Result<(), String> {
-    isolated(TIME_LIMIT, || Sandbox::new(TIME_LIMIT, &Saved::default())?.load(source).map(|_| json!(null))).map(|_| ())
+    isolated(TIME_LIMIT, None, |line| Sandbox::new(TIME_LIMIT, line)?.load(source).map(|_| json!(null))).map(|_| ())
 }
 
-/// Call the tool's `handler(ctx, params)` and return what it gave back and
-/// what it changed in `saved`; keeping the changes is up to the caller.
-pub fn run(source: &str, ctx: &Value, params: &Value, saved: &Saved) -> Result<Outcome, String> {
-    run_with_limit(source, ctx, params, saved, TIME_LIMIT)
+/// Call the tool's `handler(ctx, params)` and return what it gave back. `db`
+/// answers its queries; without one they are refused.
+pub fn run(source: &str, ctx: &Value, params: &Value, db: Option<Query>) -> Result<Outcome, String> {
+    run_with_limit(source, ctx, params, db, TIME_LIMIT)
 }
 
-fn run_with_limit(source: &str, ctx: &Value, params: &Value, saved: &Saved, limit: Duration) -> Result<Outcome, String> {
+fn run_with_limit(source: &str, ctx: &Value, params: &Value, db: Option<Query>, limit: Duration) -> Result<Outcome, String> {
     let started = Instant::now();
-    let v = isolated(limit, || {
-        let sandbox = Sandbox::new(limit, saved)?;
+    let v = isolated(limit, db, |line| {
+        let sandbox = Sandbox::new(limit, line)?;
         let handler = sandbox.load(source)?;
         let ctx = to_lua(&sandbox.lua, ctx)?;
         let params = to_lua(&sandbox.lua, params)?;
@@ -212,15 +131,13 @@ fn run_with_limit(source: &str, ctx: &Value, params: &Value, saved: &Saved, limi
                 .map_err(|e| format!("handler returned something that is not JSON: {}", describe(e)))?,
         };
         let output = sandbox.output.borrow().clone();
-        let saved = sandbox.mine.borrow().changes();
-        Ok(json!({ "result": result, "output": output, "saved": saved }))
+        Ok(json!({ "result": result, "output": output }))
     })?;
     let output = v["output"]
         .as_array()
         .map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let saved = Vec::deserialize(&v["saved"]).map_err(|_| "the sandbox crashed".to_string())?;
-    Ok(Outcome { result: v["result"].clone(), output, saved, duration_ms: started.elapsed().as_millis() })
+    Ok(Outcome { result: v["result"].clone(), output, duration_ms: started.elapsed().as_millis() })
 }
 
 /// How long past the limit a sandbox may take before it is killed. Within the
@@ -229,56 +146,99 @@ fn run_with_limit(source: &str, ctx: &Value, params: &Value, saved: &Saved, limi
 /// with `pcall`, and long-running C functions such as pattern matching.
 const KILL_GRACE: Duration = Duration::from_secs(1);
 
+/// What a running tool asks of botforge: a statement and its values, answered
+/// with the records.
+pub type Query<'a> = &'a mut dyn FnMut(&str, &[Value]) -> Result<Value, String>;
+
+/// The child's two pipes to botforge. Each message is one line of JSON: the
+/// child sends any number of queries, each answered before it goes on, and
+/// then what it produced.
+#[derive(Clone, Copy)]
+struct Line {
+    from_parent: libc::c_int,
+    to_parent: libc::c_int,
+}
+
+impl Line {
+    fn send(self, message: &Value) -> bool {
+        write_all(self.to_parent, format!("{message}\n").as_bytes())
+    }
+
+    fn query(self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        let lost = || "botforge did not answer".to_string();
+        if !self.send(&json!({ "query": sql, "params": params })) {
+            return Err(lost());
+        }
+        let mut answer = Vec::new();
+        while answer.last() != Some(&b'\n') {
+            match read_some(self.from_parent) {
+                Some(bytes) if !bytes.is_empty() => answer.extend(bytes),
+                _ => return Err(lost()),
+            }
+        }
+        outcome(serde_json::from_slice(&answer).map_err(|_| lost())?)
+    }
+}
+
+fn message(outcome: Result<Value, String>) -> Value {
+    match outcome {
+        Ok(v) => json!({ "ok": v }),
+        Err(e) => json!({ "err": e }),
+    }
+}
+
+fn outcome(mut message: Value) -> Result<Value, String> {
+    match message["err"].as_str() {
+        Some(e) => Err(e.to_string()),
+        None => Ok(message["ok"].take()),
+    }
+}
+
 /// Run `f` in a forked child process and return what it produced. The child is
 /// killed once `limit` plus [`KILL_GRACE`] has passed, and the kernel stops it
-/// on CPU time as well, so no tool can outlive its limit.
-fn isolated(limit: Duration, f: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
-    let mut fds = [0; 2];
-    // SAFETY: plain POSIX calls. The child only runs the Lua sandbox, writes its
-    // answer to the pipe and leaves with `_exit`, touching no state shared
-    // with the parent's other threads.
+/// on CPU time as well, so no tool can outlive its limit. The child holds no
+/// file: its queries are answered here, by `db`.
+fn isolated(limit: Duration, mut db: Option<Query>, f: impl FnOnce(Line) -> Result<Value, String>) -> Result<Value, String> {
+    let (mut up, mut down) = ([0; 2], [0; 2]);
+    // SAFETY: plain POSIX calls. The child only runs the Lua sandbox, talks over
+    // its pipes and leaves with `_exit`, touching no state shared with the
+    // parent's other threads.
     unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
+        if libc::pipe(up.as_mut_ptr()) != 0 {
             return Err("cannot start the sandbox".into());
         }
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+        if libc::pipe(down.as_mut_ptr()) != 0 {
+            close_all(&up);
+            return Err("cannot start the sandbox".into());
+        }
         let pid = libc::fork();
         if pid < 0 {
-            libc::close(read_fd);
-            libc::close(write_fd);
+            close_all(&up);
+            close_all(&down);
             return Err("cannot start the sandbox".into());
         }
         if pid == 0 {
-            close_inherited(write_fd);
+            let line = Line { from_parent: down[0], to_parent: up[1] };
+            close_inherited([line.from_parent, line.to_parent]);
             let cpu = limit.as_secs() + KILL_GRACE.as_secs() + 1;
             let rl = libc::rlimit { rlim_cur: cpu as libc::rlim_t, rlim_max: (cpu + 1) as libc::rlim_t };
             libc::setrlimit(libc::RLIMIT_CPU, &rl);
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(line)))
                 .unwrap_or_else(|_| Err("the sandbox crashed".into()));
-            let text = match answer {
-                Ok(v) => json!({ "ok": v }),
-                Err(e) => json!({ "err": e }),
-            }
-            .to_string();
-            let mut rest = text.as_bytes();
-            while !rest.is_empty() {
-                let n = libc::write(write_fd, rest.as_ptr().cast(), rest.len());
-                if n <= 0 {
-                    break;
-                }
-                rest = &rest[n as usize..];
-            }
+            line.send(&message(answer));
             libc::_exit(0);
         }
-        libc::close(write_fd);
-        let collected = collect(read_fd, Instant::now() + limit + KILL_GRACE);
-        libc::close(read_fd);
-        if collected.is_none() {
+        libc::close(up[1]);
+        libc::close(down[0]);
+        let answer = converse(up[0], down[1], Instant::now() + limit + KILL_GRACE, &mut db);
+        libc::close(up[0]);
+        libc::close(down[1]);
+        if answer.is_none() {
             libc::kill(pid, libc::SIGKILL);
         }
         let mut status = 0;
         libc::waitpid(pid, &mut status, 0);
-        let Some(bytes) = collected else {
+        let Some(answer) = answer else {
             return Err("time limit reached".into());
         };
         if libc::WIFSIGNALED(status) {
@@ -287,63 +247,108 @@ fn isolated(limit: Duration, f: impl FnOnce() -> Result<Value, String>) -> Resul
                 sig => format!("the sandbox crashed (signal {sig})"),
             });
         }
-        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| "the sandbox crashed".to_string())?;
-        match (answer.get("ok"), answer.get("err").and_then(Value::as_str)) {
-            (Some(v), _) => Ok(v.clone()),
-            (None, Some(e)) => Err(e.to_string()),
-            _ => Err("the sandbox crashed".into()),
-        }
+        if answer.is_null() { Err("the sandbox crashed".into()) } else { outcome(answer) }
+    }
+}
+
+fn close_all(fds: &[libc::c_int]) {
+    for fd in fds {
+        // SAFETY: the caller owns these descriptors and is done with them.
+        unsafe { libc::close(*fd) };
     }
 }
 
 /// In the child: close every descriptor inherited from the server (client
-/// connections, the listener, the database) except stdio and `keep`, so a
+/// connections, the listener, the databases) except stdio and `keep`, so a
 /// running tool holds nothing of the parent's open.
 ///
 /// # Safety
 /// Call only in a freshly forked child.
-unsafe fn close_inherited(keep: libc::c_int) {
-    let close_range = |from: libc::c_uint, to: libc::c_uint| unsafe {
-        libc::syscall(libc::SYS_close_range, from, to, 0) == 0
+unsafe fn close_inherited(mut keep: [libc::c_int; 2]) {
+    keep.sort_unstable();
+    let close_range = |from: libc::c_int, to: libc::c_uint| {
+        from as libc::c_uint > to || unsafe { libc::syscall(libc::SYS_close_range, from, to, 0) == 0 }
     };
-    let keep_u = keep as libc::c_uint;
-    let done = (keep_u <= 3 || close_range(3, keep_u - 1)) && close_range(keep_u + 1, libc::c_uint::MAX);
+    let [low, high] = keep;
+    let done = close_range(3, (low - 1) as libc::c_uint)
+        && close_range(low + 1, (high - 1) as libc::c_uint)
+        && close_range(high + 1, libc::c_uint::MAX);
     if !done {
         for fd in 3..4096 {
-            if fd != keep {
+            if !keep.contains(&fd) {
                 unsafe { libc::close(fd) };
             }
         }
     }
 }
 
-/// Everything the child writes until it closes the pipe, or `None` if the
-/// deadline comes first.
-fn collect(fd: libc::c_int, deadline: Instant) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
+/// Answer the child's queries until it sends what it produced. `Null` if it
+/// ends without that, `None` if the deadline comes first.
+fn converse(from_child: libc::c_int, to_child: libc::c_int, deadline: Instant, db: &mut Option<Query>) -> Option<Value> {
+    let mut received = Vec::new();
     loop {
         let left = deadline.checked_duration_since(Instant::now())?;
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: `pfd` and `buf` outlive the calls.
+        let mut pfd = libc::pollfd { fd: from_child, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` outlives the call.
         let ready = unsafe { libc::poll(&mut pfd, 1, left.as_millis().clamp(1, i32::MAX as u128) as i32) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Some(out);
+        if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Some(Value::Null);
         }
-        if ready == 0 {
+        if ready <= 0 {
             continue;
         }
+        let bytes = read_some(from_child).unwrap_or_default();
+        if bytes.is_empty() {
+            return Some(Value::Null);
+        }
+        received.extend(bytes);
+        // The child waits for each answer, so there is never more than one line.
+        if received.last() != Some(&b'\n') {
+            continue;
+        }
+        let Ok(said) = serde_json::from_slice::<Value>(&received) else {
+            return Some(Value::Null);
+        };
+        received.clear();
+        let Some(sql) = said["query"].as_str() else {
+            return Some(said);
+        };
+        let answer = match db {
+            Some(db) => db(sql, said["params"].as_array().map_or(&[], Vec::as_slice)),
+            None => Err("this bot may not use the database: its owner can allow it with set_database".into()),
+        };
+        // If the child is gone, the next read tells.
+        write_all(to_child, format!("{}\n", message(answer)).as_bytes());
+    }
+}
+
+/// Empty at the end of the pipe, `None` on an error.
+fn read_some(fd: libc::c_int) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        // SAFETY: `buf` outlives the call.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        match n {
-            0 => return Some(out),
-            n if n > 0 => out.extend_from_slice(&buf[..n as usize]),
-            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-            _ => return Some(out),
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Some(buf);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
         }
     }
+}
+
+fn write_all(fd: libc::c_int, mut rest: &[u8]) -> bool {
+    while !rest.is_empty() {
+        // SAFETY: `rest` outlives the call.
+        let n = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
+        if n > 0 {
+            rest = &rest[n as usize..];
+        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+    true
 }
 
 fn to_lua(lua: &Lua, v: &Value) -> Result<LuaValue, String> {
@@ -351,6 +356,18 @@ fn to_lua(lua: &Lua, v: &Value) -> Result<LuaValue, String> {
         .serialize_none_to_null(false)
         .serialize_unit_to_null(false);
     lua.to_value_with(v, options).map_err(describe)
+}
+
+/// A value for a query.
+fn plain(v: &LuaValue) -> Result<Value, String> {
+    match v {
+        LuaValue::Nil => Ok(Value::Null),
+        LuaValue::Boolean(b) => Ok(json!(b)),
+        LuaValue::Integer(i) => Ok(json!(i)),
+        LuaValue::Number(n) => Ok(json!(n)),
+        LuaValue::String(s) => Ok(json!(s.to_string_lossy())),
+        other => Err(format!("a value for ? cannot be a {}", other.type_name())),
+    }
 }
 
 fn show(v: &LuaValue) -> String {
@@ -390,7 +407,7 @@ mod tests {
     }
 
     fn run_src(body: &str) -> Result<Outcome, String> {
-        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}), &Saved::default())
+        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}), None)
     }
 
     /// Runs `source` on its own thread and gives up after `wait`: a sandbox
@@ -399,7 +416,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let source = source.to_string();
         thread::spawn(move || {
-            let _ = tx.send(run(&source, &ctx(), &json!({}), &Saved::default()));
+            let _ = tx.send(run(&source, &ctx(), &json!({}), None));
         });
         rx.recv_timeout(wait).ok()
     }
@@ -407,7 +424,7 @@ mod tests {
     #[test]
     fn add_returns_the_sum() {
         let src = "function handler(ctx, params) return params.a + params.b end";
-        let out = run(src, &ctx(), &json!({ "a": 2, "b": 2 }), &Saved::default()).unwrap();
+        let out = run(src, &ctx(), &json!({ "a": 2, "b": 2 }), None).unwrap();
         assert_eq!(out.result, json!(4));
     }
 
@@ -450,7 +467,7 @@ mod tests {
     #[test]
     fn endless_loop_stops_at_the_time_limit() {
         let started = Instant::now();
-        let err = run_with_limit("function handler() while true do end end", &ctx(), &json!({}), &Saved::default(), Duration::from_millis(300))
+        let err = run_with_limit("function handler() while true do end end", &ctx(), &json!({}), None, Duration::from_millis(300))
             .unwrap_err();
         assert!(err.contains("time limit"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -523,40 +540,27 @@ mod tests {
         assert!(err.contains("not JSON"), "{err}");
     }
 
-    fn with_saved(saved: &Saved, body: &str) -> Result<Outcome, String> {
-        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}), saved)
+    #[test]
+    fn queries_are_answered_from_outside() {
+        let mut asked = Vec::new();
+        let mut db = |sql: &str, params: &[Value]| {
+            asked.push((sql.to_string(), json!(params)));
+            if sql == "bad" { Err("no such table".into()) } else { Ok(json!([{ "name": "Anna\nB", "note": null }])) }
+        };
+        let src = "function handler()
+            local rows = db.query('one', 'a', 2, nil, true)
+            local ok, err = pcall(db.query, 'bad')
+            return { n = #rows, name = rows[1].name, note = rows[1].note == nil, ok = ok, err = tostring(err) }
+        end";
+        let out = run(src, &ctx(), &json!({}), Some(&mut db)).unwrap().result;
+        assert_eq!((&out["n"], &out["name"], &out["note"], &out["ok"]), (&json!(1), &json!("Anna\nB"), &json!(true), &json!(false)));
+        assert!(out["err"].as_str().unwrap().contains("no such table"), "{out}");
+        assert_eq!(asked, [("one".into(), json!(["a", 2, null, true])), ("bad".into(), json!([]))]);
     }
 
     #[test]
-    fn a_tool_reads_what_is_saved_and_returns_its_changes() {
-        let saved = Saved::from([
-            ("a/1".into(), json!({ "n": 1 })),
-            ("a/2".into(), json!("two")),
-            ("b".into(), json!([1, 2])),
-        ]);
-        let out = with_saved(
-            &saved,
-            "mine.set('a/1', { n = mine.get('a/1').n + 1 })
-             mine.delete('a/2')
-             mine.set('x', true)
-             return { keys = mine.keys('a/'), n = mine.get('a/1').n, gone = mine.get('a/2') == nil, all = #mine.keys(), list = mine.get('b') }",
-        )
-        .unwrap();
-        assert_eq!(out.result, json!({ "keys": ["a/1"], "n": 2, "gone": true, "all": 3, "list": [1, 2] }));
-        let change = |key: &str, value| Change { key: key.into(), value };
-        assert_eq!(
-            out.saved,
-            [change("a/1", Some(json!({ "n": 2 }))), change("a/2", None), change("x", Some(json!(true)))]
-        );
-    }
-
-    #[test]
-    fn what_a_tool_may_save_is_bounded() {
-        let none = Saved::default();
-        assert!(with_saved(&none, "mine.set('', 1)").unwrap_err().contains("key"));
-        assert!(with_saved(&none, "mine.set(string.rep('k', 201), 1)").unwrap_err().contains("key"));
-        assert!(with_saved(&none, "mine.set('f', print)").unwrap_err().contains("cannot save f"));
-        let fill = "local s = string.rep('x', 100000) for i = 1, 100 do mine.set('k' .. i, s) end";
-        assert!(with_saved(&none, fill).unwrap_err().contains("no room"));
+    fn without_a_database_queries_are_refused() {
+        assert!(run_src("return db.query('SELECT 1')").unwrap_err().contains("set_database"));
+        assert!(run_src("return db.query('SELECT ?', {})").unwrap_err().contains("cannot be a table"));
     }
 }

@@ -10,7 +10,6 @@ use crate::keys::Vault;
 use crate::lua::{Change, Saved};
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
 const SCHEMA: &str = "
@@ -129,8 +128,7 @@ const MIGRATIONS: &[&str] = &[
        ts         INTEGER NOT NULL
      );
      CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
-    // 7: what a bot's tools save. `person` is whose it is; empty: shared by
-    // everyone who uses the bot. `value` is JSON.
+    // 7: what a bot's tools save. `person` is whose it is; `value` is JSON.
     "CREATE TABLE saved (
        owner  TEXT NOT NULL,
        bot    TEXT NOT NULL,
@@ -643,14 +641,16 @@ impl Store {
         tx.commit().map_err(db_err)
     }
 
-    /// What a bot's tools have saved for `person`, and for everyone.
+    /// What a bot's tools have saved for `person`.
     pub fn saved(&self, owner: &str, bot: &str, person: &str) -> Result<Saved, String> {
-        let shelf = |person: &str| -> rusqlite::Result<BTreeMap<String, serde_json::Value>> {
-            let mut stmt = self.conn.prepare("SELECT key, value FROM saved WHERE owner = ?1 AND bot = ?2 AND person = ?3")?;
-            let rows = stmt.query_map(params![owner, bot, person], |r| Ok((r.get(0)?, parse_params(&r.get::<_, String>(1)?))))?;
-            rows.collect()
-        };
-        Ok(Saved { mine: shelf(person).map_err(db_err)?, shared: shelf("").map_err(db_err)? })
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM saved WHERE owner = ?1 AND bot = ?2 AND person = ?3")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![owner, bot, person], |r| Ok((r.get(0)?, parse_params(&r.get::<_, String>(1)?))))
+            .map_err(db_err)?;
+        rows.collect::<Result<_, _>>().map_err(db_err)
     }
 
     /// Keep what a tool changed, all of it or nothing. False, and nothing
@@ -661,15 +661,14 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for change in changes {
-            let whose = if change.shared { "" } else { person };
             match &change.value {
                 Some(value) => tx.execute(
                     "INSERT OR REPLACE INTO saved (owner, bot, person, key, value) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![owner, bot, whose, change.key, value.to_string()],
+                    params![owner, bot, person, change.key, value.to_string()],
                 ),
                 None => tx.execute(
                     "DELETE FROM saved WHERE owner = ?1 AND bot = ?2 AND person = ?3 AND key = ?4",
-                    params![owner, bot, whose, change.key],
+                    params![owner, bot, person, change.key],
                 ),
             }
             .map_err(db_err)?;

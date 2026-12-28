@@ -3,9 +3,9 @@
 //! botforge grants: no files, no operating system, no network, no loading of
 //! other code. Memory and running time are capped.
 //!
-//! A tool can save things in two places, `mine` and `shared`. It works on a
-//! copy, and its changes come back with the result: a tool that fails saves
-//! nothing, and running it again has no other effect.
+//! A tool can save things in `mine`, for the person the bot talks with. It
+//! works on a copy, and its changes come back with the result: a tool that
+//! fails saves nothing, and running it again has no other effect.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -23,23 +23,16 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(2);
 const MAX_OUTPUT_LINES: usize = 100;
 const MAX_LINE: usize = 1000;
 const MAX_SAVED_KEY: usize = 200;
-/// The most that `mine` of one person, or `shared` of one bot, may hold: the
-/// bytes of its keys and of its values as JSON.
+/// The most that may be saved for one person: the bytes of the keys and of
+/// the values as JSON.
 const MAX_SAVED: usize = 1024 * 1024;
 
-/// What a bot's tools have saved, as far as one call sees it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Saved {
-    /// Belongs to the person the bot talks with; nobody else's call sees it.
-    pub mine: BTreeMap<String, Value>,
-    /// The same for everyone who uses the bot.
-    pub shared: BTreeMap<String, Value>,
-}
+/// What a bot's tools have saved for one person; nobody else's call sees it.
+pub type Saved = BTreeMap<String, Value>;
 
 /// One thing a tool saved, or deleted if there is no value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Change {
-    pub shared: bool,
     pub key: String,
     pub value: Option<Value>,
 }
@@ -61,12 +54,11 @@ struct Sandbox {
     lua: Lua,
     output: Rc<RefCell<Vec<String>>>,
     mine: Rc<RefCell<Shelf>>,
-    shared: Rc<RefCell<Shelf>>,
 }
 
-/// The working copy behind `mine` or `shared`.
+/// The working copy behind `mine`.
 struct Shelf {
-    now: BTreeMap<String, Value>,
+    now: Saved,
     size: usize,
     changes: BTreeMap<String, Option<Value>>,
 }
@@ -76,7 +68,7 @@ fn saved_size(key: &str, value: &Value) -> usize {
 }
 
 impl Shelf {
-    fn new(now: &BTreeMap<String, Value>) -> Self {
+    fn new(now: &Saved) -> Self {
         let size = now.iter().map(|(k, v)| saved_size(k, v)).sum();
         Self { now: now.clone(), size, changes: BTreeMap::new() }
     }
@@ -100,12 +92,12 @@ impl Shelf {
         Ok(())
     }
 
-    fn changes(&self, shared: bool) -> impl Iterator<Item = Change> {
-        self.changes.iter().map(move |(key, value)| Change { shared, key: key.clone(), value: value.clone() })
+    fn changes(&self) -> Vec<Change> {
+        self.changes.iter().map(|(key, value)| Change { key: key.clone(), value: value.clone() }).collect()
     }
 }
 
-/// The table a tool sees as `mine` or `shared`.
+/// The table a tool sees as `mine`.
 fn shelf_table(lua: &Lua, shelf: &Rc<RefCell<Shelf>>) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     let s = shelf.clone();
@@ -160,11 +152,8 @@ impl Sandbox {
             .map_err(describe)?;
         globals.set("print", print).map_err(describe)?;
 
-        let mine = Rc::new(RefCell::new(Shelf::new(&saved.mine)));
-        let shared = Rc::new(RefCell::new(Shelf::new(&saved.shared)));
-        for (name, shelf) in [("mine", &mine), ("shared", &shared)] {
-            shelf_table(&lua, shelf).and_then(|t| globals.set(name, t)).map_err(describe)?;
-        }
+        let mine = Rc::new(RefCell::new(Shelf::new(saved)));
+        shelf_table(&lua, &mine).and_then(|t| globals.set("mine", t)).map_err(describe)?;
 
         let deadline = Instant::now() + time_limit;
         lua.set_hook(HookTriggers::default().every_nth_instruction(1000), move |_, _| {
@@ -176,7 +165,7 @@ impl Sandbox {
         })
         .map_err(describe)?;
 
-        Ok(Self { lua, output, mine, shared })
+        Ok(Self { lua, output, mine })
     }
 
     /// Run the tool's top level and return its `handler`.
@@ -223,8 +212,7 @@ fn run_with_limit(source: &str, ctx: &Value, params: &Value, saved: &Saved, limi
                 .map_err(|e| format!("handler returned something that is not JSON: {}", describe(e)))?,
         };
         let output = sandbox.output.borrow().clone();
-        let (mine, shared) = (sandbox.mine.borrow(), sandbox.shared.borrow());
-        let saved: Vec<Change> = mine.changes(false).chain(shared.changes(true)).collect();
+        let saved = sandbox.mine.borrow().changes();
         Ok(json!({ "result": result, "output": output, "saved": saved }))
     })?;
     let output = v["output"]
@@ -541,23 +529,24 @@ mod tests {
 
     #[test]
     fn a_tool_reads_what_is_saved_and_returns_its_changes() {
-        let saved = Saved {
-            mine: BTreeMap::from([("a/1".into(), json!({ "n": 1 })), ("a/2".into(), json!("two")), ("b".into(), json!(3))]),
-            shared: BTreeMap::from([("a/3".into(), json!([1, 2]))]),
-        };
+        let saved = Saved::from([
+            ("a/1".into(), json!({ "n": 1 })),
+            ("a/2".into(), json!("two")),
+            ("b".into(), json!([1, 2])),
+        ]);
         let out = with_saved(
             &saved,
             "mine.set('a/1', { n = mine.get('a/1').n + 1 })
              mine.delete('a/2')
-             shared.set('x', true)
-             return { keys = mine.keys('a/'), n = mine.get('a/1').n, gone = mine.get('a/2') == nil, all = #mine.keys(), list = shared.get('a/3') }",
+             mine.set('x', true)
+             return { keys = mine.keys('a/'), n = mine.get('a/1').n, gone = mine.get('a/2') == nil, all = #mine.keys(), list = mine.get('b') }",
         )
         .unwrap();
-        assert_eq!(out.result, json!({ "keys": ["a/1"], "n": 2, "gone": true, "all": 2, "list": [1, 2] }));
-        let change = |shared, key: &str, value| Change { shared, key: key.into(), value };
+        assert_eq!(out.result, json!({ "keys": ["a/1"], "n": 2, "gone": true, "all": 3, "list": [1, 2] }));
+        let change = |key: &str, value| Change { key: key.into(), value };
         assert_eq!(
             out.saved,
-            [change(false, "a/1", Some(json!({ "n": 2 }))), change(false, "a/2", None), change(true, "x", Some(json!(true)))]
+            [change("a/1", Some(json!({ "n": 2 }))), change("a/2", None), change("x", Some(json!(true)))]
         );
     }
 
@@ -567,7 +556,7 @@ mod tests {
         assert!(with_saved(&none, "mine.set('', 1)").unwrap_err().contains("key"));
         assert!(with_saved(&none, "mine.set(string.rep('k', 201), 1)").unwrap_err().contains("key"));
         assert!(with_saved(&none, "mine.set('f', print)").unwrap_err().contains("cannot save f"));
-        let fill = "local s = string.rep('x', 100000) for i = 1, 100 do shared.set('k' .. i, s) end";
+        let fill = "local s = string.rep('x', 100000) for i = 1, 100 do mine.set('k' .. i, s) end";
         assert!(with_saved(&none, fill).unwrap_err().contains("no room"));
     }
 }

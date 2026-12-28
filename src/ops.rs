@@ -80,12 +80,12 @@ pub struct DefineTool {
     /// files, the operating system, the network, require or load. Each call has a fresh
     /// state, at most 16 MB of memory and 2 seconds.
     ///
-    /// To keep something between calls, save it in mine or shared. mine belongs to the person the
-    /// bot is talking with, and no other person's call can reach it; shared is one for everyone who
-    /// uses the bot. Both work the same: mine.set(key, value) with a string key of at most 200 bytes
-    /// and any value that fits JSON; mine.get(key), nil if there is none; mine.delete(key); and
-    /// mine.keys(prefix), a sorted list of the keys that start with prefix, or of all. Each holds
-    /// 1 MB. A call that ends in an error saves nothing. All tools of a bot see the same.
+    /// To keep something between calls, save it in mine. It belongs to the person the bot is talking
+    /// with, and no other person's call can reach it: mine.set(key, value) with a string key of at
+    /// most 200 bytes and any value that fits JSON; mine.get(key), nil if there is none;
+    /// mine.delete(key); and mine.keys(prefix), a sorted list of the keys that start with prefix, or
+    /// of all. It holds 1 MB for each person. A call that ends in an error saves nothing. All tools
+    /// of a bot see the same.
     pub source: String,
 }
 
@@ -517,13 +517,12 @@ fn emails(people: Vec<String>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// How often a tool is run again because someone else's call changed what is
-/// saved while it ran.
+/// How often a tool is run again because another call changed what is saved
+/// for the same person while it ran.
 const MAX_RERUNS: usize = 5;
 
 /// Run a stored tool in the sandbox, after checking the arguments, and keep
-/// what it saves for `person` and for everyone. The store is not locked while
-/// the tool runs.
+/// what it saves for `person`. The store is not locked while the tool runs.
 fn run_tool(
     store: &Mutex<Store>,
     owner: &str,
@@ -544,7 +543,7 @@ fn run_tool(
             return Ok(outcome);
         }
     }
-    Err(failed("too many others are saving at the same time, try again".into()))
+    Err(failed("too many calls are saving at the same time, try again".into()))
 }
 
 /// Shaped like a model id of any provider, e.g. `claude-haiku-5-5` or
@@ -1114,25 +1113,22 @@ mod tests {
         assert!(set(201).is_err());
     }
 
-    /// Counts its calls, for the person and for everyone.
-    const COUNT: &str = "function handler()
-        local function up(place) local n = (place.get('n') or 0) + 1 place.set('n', n) return n end
-        return { mine = up(mine), shared = up(shared) }
-    end";
+    /// Counts its calls for each person.
+    const COUNT: &str = "function handler() local n = (mine.get('n') or 0) + 1 mine.set('n', n) return n end";
 
     #[test]
-    fn what_a_tool_saves_is_one_persons_or_everyones() {
+    fn what_a_tool_saves_is_one_persons_and_goes_with_its_bot() {
         let s = calculator();
         define(&s, json!({ "name": "count", "source": COUNT })).unwrap();
         let tool = s.lock().unwrap().tool("admin@example.org", "calculator", "count").unwrap();
         let count = |person: &str| run_tool(&s, "admin@example.org", person, &tool, &json!({}), &admin()).unwrap().result;
-        assert_eq!(count("whatsapp:1"), json!({ "mine": 1, "shared": 1 }));
-        assert_eq!(count("whatsapp:1"), json!({ "mine": 2, "shared": 2 }));
-        assert_eq!(count("whatsapp:2"), json!({ "mine": 1, "shared": 3 }));
+        assert_eq!(count("whatsapp:1"), json!(1));
+        assert_eq!(count("whatsapp:1"), json!(2));
+        assert_eq!(count("whatsapp:2"), json!(1));
         // A bot made again under the same name starts empty.
         go(&s, "delete_bot", json!({ "bot": "calculator" })).unwrap();
         go(&s, "create_bot", json!({ "name": "calculator" })).unwrap();
-        assert_eq!(count("whatsapp:1"), json!({ "mine": 1, "shared": 1 }));
+        assert_eq!(count("whatsapp:1"), json!(1));
     }
 
     #[test]
@@ -1155,6 +1151,6 @@ mod tests {
             .collect();
         calls.into_iter().for_each(|c| drop(c.join().unwrap()));
         let last = go(&s, "test_tool", json!({ "bot": "calculator", "name": "count" })).unwrap();
-        assert_eq!(last["result"], json!({ "mine": 4, "shared": 4 }));
+        assert_eq!(last["result"], json!(4));
     }
 }

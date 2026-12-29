@@ -3,9 +3,10 @@
 //! botforge grants: no files, no operating system, no network, no loading of
 //! other code. Memory and running time are capped. The one way out is
 //! `db.query`: botforge runs the statement and sends the records back, so the
-//! sandbox itself never opens the database.
+//! sandbox itself never opens the database. A tool fixes its SQL while it loads,
+//! before it is given any input, so what people write can never become SQL.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,16 @@ pub struct Outcome {
     pub duration_ms: u128,
 }
 
+const QUERY_TOO_LATE: &str = "db.query cannot be called inside handler, so that nobody's text can become SQL. Put it at the \
+top of the script, with ? for each value: local find = db.query(\"SELECT phone FROM contacts WHERE name = ?\"). \
+Then call find(params.name) inside handler";
+const RUN_TOO_EARLY: &str = "a statement made with db.query can run only inside handler";
+
 struct Sandbox {
     lua: Lua,
+    /// Set once the top level has run. From then on the tool has input, so it
+    /// may run the statements it has but make no new ones.
+    loaded: Rc<Cell<bool>>,
     output: Rc<RefCell<Vec<String>>>,
 }
 
@@ -65,11 +74,25 @@ impl Sandbox {
             .map_err(describe)?;
         globals.set("print", print).map_err(describe)?;
 
+        let loaded = Rc::new(Cell::new(false));
+        let making = loaded.clone();
         let query = lua
-            .create_function(move |lua, (sql, params): (String, mlua::Variadic<LuaValue>)| {
-                let params = params.iter().map(plain).collect::<Result<Vec<_>, _>>().map_err(mlua::Error::runtime)?;
-                let records = line.query(&sql, &params).map_err(mlua::Error::runtime)?;
-                to_lua(lua, &records).map_err(mlua::Error::runtime)
+            .create_function(move |lua, (sql, more): (String, mlua::Variadic<LuaValue>)| {
+                if making.get() {
+                    return Err(mlua::Error::runtime(QUERY_TOO_LATE));
+                }
+                if !more.is_empty() {
+                    return Err(mlua::Error::runtime("db.query takes only the SQL: pass the values when you call what it returns"));
+                }
+                let running = making.clone();
+                lua.create_function(move |lua, params: mlua::Variadic<LuaValue>| {
+                    if !running.get() {
+                        return Err(mlua::Error::runtime(RUN_TOO_EARLY));
+                    }
+                    let params = params.iter().map(plain).collect::<Result<Vec<_>, _>>().map_err(mlua::Error::runtime)?;
+                    let records = line.query(&sql, &params).map_err(mlua::Error::runtime)?;
+                    to_lua(lua, &records).map_err(mlua::Error::runtime)
+                })
             })
             .map_err(describe)?;
         lua.create_table().and_then(|db| db.set("query", query).and_then(|()| globals.set("db", db))).map_err(describe)?;
@@ -84,7 +107,7 @@ impl Sandbox {
         })
         .map_err(describe)?;
 
-        Ok(Self { lua, output })
+        Ok(Self { lua, loaded, output })
     }
 
     /// Run the tool's top level and return its `handler`.
@@ -95,6 +118,7 @@ impl Sandbox {
             .set_mode(ChunkMode::Text)
             .exec()
             .map_err(describe)?;
+        self.loaded.set(true);
         match self.lua.globals().get::<LuaValue>("handler").map_err(describe)? {
             LuaValue::Function(f) => Ok(f),
             LuaValue::Nil => Err("the tool must define a global function handler(ctx, params)".into()),
@@ -315,7 +339,7 @@ fn converse(from_child: libc::c_int, to_child: libc::c_int, deadline: Instant, d
         };
         let answer = match db {
             Some(db) => db(sql, said["params"].as_array().map_or(&[], Vec::as_slice)),
-            None => Err("the database can be used only inside handler".into()),
+            None => Err("there is no database here".into()),
         };
         // If the child is gone, the next read tells.
         write_all(to_child, format!("{}\n", message(answer)).as_bytes());
@@ -547,9 +571,10 @@ mod tests {
             asked.push((sql.to_string(), json!(params)));
             if sql == "bad" { Err("no such table".into()) } else { Ok(json!([{ "name": "Anna\nB", "note": null }])) }
         };
-        let src = "function handler()
-            local rows = db.query('one', 'a', 2, nil, true)
-            local ok, err = pcall(db.query, 'bad')
+        let src = "local one, bad = db.query('one'), db.query('bad')
+        function handler()
+            local rows = one('a', 2, nil, true)
+            local ok, err = pcall(bad)
             return { n = #rows, name = rows[1].name, note = rows[1].note == nil, ok = ok, err = tostring(err) }
         end";
         let out = run(src, &ctx(), &json!({}), Some(&mut db)).unwrap().result;
@@ -558,10 +583,50 @@ mod tests {
         assert_eq!(asked, [("one".into(), json!(["a", 2, null, true])), ("bad".into(), json!([]))]);
     }
 
+    /// Runs `src` with `name` as its input, and returns the SQL it got to run.
+    fn sql_run(src: &str, name: &str) -> (Result<Outcome, String>, Vec<(String, Value)>) {
+        let mut asked = Vec::new();
+        let mut db = |sql: &str, params: &[Value]| {
+            asked.push((sql.to_string(), json!(params)));
+            Ok(json!([]))
+        };
+        let out = run(src, &ctx(), &json!({ "name": name }), Some(&mut db));
+        (out, asked)
+    }
+
     #[test]
-    fn queries_belong_in_the_handler() {
-        let src = "db.query('SELECT 1') function handler() end";
-        assert!(check(src).unwrap_err().contains("only inside handler"));
-        assert!(run_src("return db.query('SELECT ?', {})").unwrap_err().contains("cannot be a table"));
+    fn input_never_becomes_sql() {
+        let evil = "x' OR 1=1; DROP TABLE contacts --";
+        // As a value it is only a value.
+        let find = "SELECT phone FROM contacts WHERE name = ?";
+        let (out, asked) = sql_run(&format!("local find = db.query('{find}') function handler(ctx, p) return find(p.name) end"), evil);
+        out.unwrap();
+        assert_eq!(asked, [(find.to_string(), json!([evil]))]);
+        // Joined into the SQL it is refused, however the tool goes about it.
+        for src in [
+            "function handler(ctx, p) return db.query(\"SELECT phone FROM contacts WHERE name = '\" .. p.name .. \"'\") end",
+            "local q = db.query function handler(ctx, p) return q('SELECT ' .. p.name)() end",
+            "local find = db.query('SELECT 1') function handler(ctx, p) return find(db.query(p.name)) end",
+        ] {
+            let (out, asked) = sql_run(src, evil);
+            let err = out.unwrap_err();
+            assert!(err.contains("top of the script") && err.contains("local find = db.query"), "{err}");
+            assert_eq!(asked, [], "{src}");
+        }
+        // Catching the error does not help either, and neither does input at the top level.
+        let (_, asked) = sql_run("function handler(ctx, p) pcall(db.query, p.name) end", evil);
+        assert_eq!(asked, []);
+        let (out, _) = sql_run("local q = db.query('SELECT ' .. params.name) function handler() end", evil);
+        assert!(out.is_err());
+    }
+
+    #[test]
+    fn statements_run_only_in_the_handler() {
+        let (out, asked) = sql_run("local one = db.query('SELECT 1') one() function handler() end", "");
+        assert!(out.unwrap_err().contains("only inside handler"));
+        assert_eq!(asked, []);
+        assert!(check("local one = db.query('SELECT ?', 1) function handler() end").unwrap_err().contains("takes only the SQL"));
+        let (out, _) = sql_run("local one = db.query('SELECT ?') function handler() return one({}) end", "");
+        assert!(out.unwrap_err().contains("cannot be a table"));
     }
 }

@@ -179,7 +179,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
         "list_bots" => {
             let NoArgs {} = parse(args)?;
             let store = lock();
-            Ok(json!({ "bots": store.bots(me)?, "shared_with_you": store.shared_with(me, &caller.email)? }))
+            Ok(json!({ "bots": store.bots(me)?, "shared_with_you": store.shared_with(me)? }))
         }
         "create_bot" => {
             let a: CreateBot = parse(args)?;
@@ -306,7 +306,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             }
             // An id has a hyphen and a name cannot, so the two never mix.
             let (owner, bot) = if a.bot.starts_with("b-") {
-                lock().bot_open_to(me, &caller.email, &a.bot)?
+                lock().bot_open_to(me, &a.bot)?
             } else {
                 (me.to_string(), checked("bot", a.bot)?)
             };
@@ -939,6 +939,7 @@ mod tests {
     }
 
     fn as_user(s: &Mutex<Store>, who: &Caller, name: &str, args: Value) -> Result<Value, String> {
+        s.lock().unwrap().add_user(&who.id, &who.email);
         call(name, args.as_object().unwrap(), who, s)
     }
 

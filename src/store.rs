@@ -130,8 +130,9 @@ const MIGRATIONS: &[&str] = &[
     // 7: users, each with a lasting id (a random UUID). Until now everything
     // belonged to an email; from here on `owner` is a user's id, and so is
     // `talker` for someone signed in. `account` is the sign-in server's id for
-    // the user, unknown until they next sign in. Emails remain where they
-    // name someone to a person: who a bot is shared with, and the log.
+    // the user, unknown until they next sign in. A user may have several
+    // emails; an email is one user's. Elsewhere emails remain where they name
+    // someone to a person: who a bot is shared with, and the log.
     "PRAGMA defer_foreign_keys = ON;
      CREATE TABLE users (
        id      TEXT PRIMARY KEY DEFAULT (
@@ -143,6 +144,11 @@ const MIGRATIONS: &[&str] = &[
      INSERT INTO users (email)
        SELECT owner FROM bots UNION SELECT owner FROM keys UNION SELECT owner FROM activity UNION
        SELECT owner FROM whatsapp UNION SELECT talker FROM messages WHERE talker LIKE '%@%';
+     CREATE TABLE user_emails (
+       email TEXT PRIMARY KEY,
+       user  TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE
+     );
+     INSERT INTO user_emails SELECT email, id FROM users;
      UPDATE bots SET owner = (SELECT id FROM users WHERE email = owner);
      UPDATE tools SET owner = (SELECT id FROM users WHERE email = owner);
      UPDATE keys SET owner = (SELECT id FROM users WHERE email = owner);
@@ -150,7 +156,8 @@ const MIGRATIONS: &[&str] = &[
      UPDATE bot_people SET owner = (SELECT id FROM users WHERE email = owner);
      UPDATE messages SET owner = (SELECT id FROM users WHERE email = owner);
      UPDATE messages SET talker = (SELECT id FROM users WHERE email = talker) WHERE talker LIKE '%@%';
-     UPDATE whatsapp SET owner = (SELECT id FROM users WHERE email = owner)",
+     UPDATE whatsapp SET owner = (SELECT id FROM users WHERE email = owner);
+     ALTER TABLE users DROP COLUMN email",
 ];
 
 /// One conversation: between a bot and one person, who may have several.
@@ -207,7 +214,7 @@ pub struct Access {
 pub struct SharedBot {
     pub id: String,
     pub name: String,
-    /// Their email.
+    /// The first of their emails.
     pub owner: String,
 }
 
@@ -377,27 +384,23 @@ impl Store {
     }
 
     /// The id of the user who has just signed in: `account` is the sign-in
-    /// server's id for them, and `email` their address there. A user from
-    /// before there were ids is recognised by email, once. After that the
-    /// account is who they are, and someone else who gets the same email is
-    /// a new user.
+    /// server's id for them, and `email` their address there. Either of the two
+    /// is enough to be the same user as before; an address seen for the first
+    /// time becomes one of theirs.
     pub fn signed_in(&self, account: &str, email: &str) -> Result<String, String> {
-        let known: Option<(String, String)> = self
-            .conn
-            .query_row("SELECT id, email FROM users WHERE account = ?1", [account], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(db_err)?;
-        if let Some((id, known)) = known {
-            if known != email {
-                self.conn.execute("UPDATE users SET email = ?2 WHERE id = ?1", [&id, email]).map_err(db_err)?;
-            }
-            return Ok(id);
+        let one = |sql: &str, value: &str| self.conn.query_row(sql, [value], |r| r.get::<_, String>(0)).optional().map_err(db_err);
+        let id = if let Some(id) = one("SELECT id FROM users WHERE account = ?1", account)? {
+            id
+        } else if let Some(id) = one("SELECT user FROM user_emails WHERE email = ?1", email)? {
+            self.conn.execute("UPDATE users SET account = ?2 WHERE id = ?1", [&id, account]).map_err(db_err)?;
+            id
+        } else {
+            one("INSERT INTO users (account) VALUES (?1) RETURNING id", account)?.ok_or("cannot add the user")?
+        };
+        if one("SELECT user FROM user_emails WHERE email = ?1", email)?.is_none() {
+            self.conn.execute("INSERT INTO user_emails (email, user) VALUES (?1, ?2)", [email, &id]).map_err(db_err)?;
         }
-        let one = |sql: &str| self.conn.query_row(sql, [account, email], |r| r.get(0)).optional().map_err(db_err);
-        if let Some(id) = one("UPDATE users SET account = ?1 WHERE account IS NULL AND email = ?2 RETURNING id")? {
-            return Ok(id);
-        }
-        one("INSERT INTO users (account, email) VALUES (?1, ?2) RETURNING id")?.ok_or_else(|| "cannot add the user".into())
+        Ok(id)
     }
 
     /// Store an API key, sealed with the master key, or replace one of the same name.
@@ -471,7 +474,7 @@ impl Store {
             return Ok((0, 0));
         };
         let rows: Vec<(String, String, Vec<u8>, String)> = {
-            let mut stmt = self.conn.prepare("SELECT owner, name, sealed, coalesce((SELECT email FROM users WHERE id = owner), '') FROM keys").map_err(db_err)?;
+            let mut stmt = self.conn.prepare("SELECT owner, name, sealed, coalesce((SELECT email FROM user_emails WHERE user = owner ORDER BY rowid LIMIT 1), '') FROM keys").map_err(db_err)?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(db_err)?;
             rows.collect::<Result<_, _>>().map_err(db_err)?
         };
@@ -687,15 +690,15 @@ impl Store {
     }
 
     /// The owner and name of the bot with this id, if the signed-in user
-    /// `me`, with this `email`, may use it. A bot that is closed to them looks
-    /// like none.
-    pub fn bot_open_to(&self, me: &str, email: &str, id: &str) -> Result<(String, String), String> {
+    /// `me` may use it. A bot that is closed to them looks like none.
+    pub fn bot_open_to(&self, me: &str, id: &str) -> Result<(String, String), String> {
         self.conn
             .query_row(
                 "SELECT owner, name FROM bots b WHERE id = ?1 AND (
                    owner = ?2 OR signed_in = 'anyone' OR (signed_in = 'listed' AND EXISTS (
-                     SELECT 1 FROM bot_people p WHERE p.owner = b.owner AND p.bot = b.name AND p.email = ?3)))",
-                params![id, me, email],
+                     SELECT 1 FROM bot_people p JOIN user_emails e ON e.email = p.email
+                     WHERE p.owner = b.owner AND p.bot = b.name AND e.user = ?2)))",
+                params![id, me],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -831,19 +834,19 @@ impl Store {
             .map_err(db_err)
     }
 
-    /// Other people's bots that list `email`, the address of user `me`. Bots open to anyone signed in
+    /// Other people's bots that list any email of user `me`. Bots open to anyone signed in
     /// are not listed: their owner passes on the id.
-    pub fn shared_with(&self, me: &str, email: &str) -> Result<Vec<SharedBot>, String> {
+    pub fn shared_with(&self, me: &str) -> Result<Vec<SharedBot>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT b.id, b.name, u.email FROM bot_people p JOIN bots b ON b.owner = p.owner AND b.name = p.bot
-                 JOIN users u ON u.id = b.owner
-                 WHERE p.email = ?2 AND b.owner != ?1 AND b.signed_in = 'listed' ORDER BY u.email, b.name",
+                "SELECT DISTINCT b.id, b.name, (SELECT email FROM user_emails WHERE user = b.owner ORDER BY rowid LIMIT 1) AS owner
+                 FROM bot_people p JOIN bots b ON b.owner = p.owner AND b.name = p.bot JOIN user_emails e ON e.email = p.email
+                 WHERE e.user = ?1 AND b.owner != ?1 AND b.signed_in = 'listed' ORDER BY 3, 2",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map([me, email], |r| Ok(SharedBot { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)? }))
+            .query_map([me], |r| Ok(SharedBot { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)? }))
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
@@ -1003,11 +1006,12 @@ fn no_tool(bot: &str, name: &str) -> String {
 #[cfg(test)]
 impl Store {
     pub fn add_user(&self, id: &str, email: &str) {
-        self.conn.execute("INSERT INTO users (id, email) VALUES (?1, ?2)", [id, email]).unwrap();
+        self.conn.execute("INSERT OR IGNORE INTO users (id) VALUES (?1)", [id]).unwrap();
+        self.conn.execute("INSERT OR IGNORE INTO user_emails VALUES (?1, ?2)", [email, id]).unwrap();
     }
 
     pub fn id_of(&self, email: &str) -> String {
-        self.conn.query_row("SELECT id FROM users WHERE email = ?1", [email], |r| r.get(0)).unwrap()
+        self.conn.query_row("SELECT user FROM user_emails WHERE email = ?1", [email], |r| r.get(0)).unwrap()
     }
 }
 
@@ -1122,9 +1126,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Someone who signs in is the same user from then on, whatever their email.
     #[test]
-    fn a_user_is_the_account_they_sign_in_with() {
+    fn one_user_may_have_several_emails() {
         let s = Store::open(":memory:").unwrap();
         let anna = s.signed_in("7", "anna@example.org").unwrap();
         let parts: Vec<_> = anna.split('-').map(str::len).collect();
@@ -1132,10 +1135,24 @@ mod tests {
         assert!(anna[14..].starts_with('4') && "89ab".contains(&anna[19..20]), "{anna}");
         assert_eq!(s.signed_in("7", "anna@example.org").unwrap(), anna);
         assert_eq!(s.signed_in("7", "anna@example.com").unwrap(), anna);
-        assert_eq!(s.id_of("anna@example.com"), anna);
-        // Neither a free email nor one that is in use makes you someone else.
-        assert_ne!(s.signed_in("8", "anna@example.org").unwrap(), anna);
-        assert_ne!(s.signed_in("9", "anna@example.com").unwrap(), anna);
+        // Both emails are hers now, also from a new account at the sign-in server.
+        assert_eq!((s.id_of("anna@example.org"), s.id_of("anna@example.com")), (anna.clone(), anna.clone()));
+        assert_eq!(s.signed_in("8", "anna@example.org").unwrap(), anna);
+        assert_eq!(s.signed_in("9", "anna@example.com").unwrap(), anna);
+        // Someone else's email does not make her them, and stays theirs.
+        let ben = s.signed_in("10", "ben@example.org").unwrap();
+        assert_ne!(ben, anna);
+        assert_eq!(s.signed_in("9", "ben@example.org").unwrap(), anna);
+        assert_eq!(s.id_of("ben@example.org"), ben);
+        // A bot shared with either of her emails is shared with her, once.
+        s.create_bot(&ben, "helper", "").unwrap();
+        let id = s.bot(&ben, "helper").unwrap().id;
+        for people in [vec!["anna@example.org"], vec!["anna@example.com"], vec!["anna@example.org", "anna@example.com"]] {
+            let people: Vec<String> = people.into_iter().map(str::to_string).collect();
+            s.set_access(&ben, "helper", Some(SignedIn::Listed), Some(&people), None).unwrap();
+            assert!(s.bot_open_to(&anna, &id).is_ok());
+            assert_eq!(s.shared_with(&anna).unwrap().len(), 1);
+        }
     }
 
     /// A database as it is before users have ids, with something in every table.
@@ -1178,7 +1195,7 @@ mod tests {
         assert_eq!(s.bots(&ben).unwrap()[0].id, "b-2");
         assert_eq!(s.lines(&me).unwrap()[0].bot.as_deref(), Some("helper"));
         assert_eq!(s.activity(&me, None, 10).unwrap()[0].caller, "anna@example.org");
-        let shared = s.shared_with(&anna, "anna@example.org").unwrap();
+        let shared = s.shared_with(&anna).unwrap();
         assert_eq!((shared[0].id.as_str(), shared[0].owner.as_str()), ("b-1", "me@example.org"));
         for (talker, text) in [(anna.as_str(), "from Anna"), ("whatsapp", "from WhatsApp")] {
             let said = s.said(Conversation { owner: &me, bot: "helper", talker, name: "trip" }, 9).unwrap();

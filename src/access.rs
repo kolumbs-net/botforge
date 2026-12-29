@@ -11,7 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use crate::store::Store;
+use crate::store::{GOOGLE, Store};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -94,10 +94,10 @@ impl Auth {
             other => return Err(format!("unknown role {other}")),
         };
         let email = claims.email.trim().to_lowercase();
-        if email.is_empty() || claims.sub.is_empty() {
+        if email.is_empty() {
             return Err("the token names no user".into());
         }
-        let id = store.lock().unwrap_or_else(|e| e.into_inner()).signed_in(&claims.sub, &email)?;
+        let id = store.lock().unwrap_or_else(|e| e.into_inner()).signed_in(GOOGLE, &email)?;
         Ok(Some(Caller { id, email, role }))
     }
 

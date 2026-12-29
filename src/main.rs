@@ -111,11 +111,6 @@ pub(crate) mod tests {
     pub const BASE: &str = "https://bots.test/botforge";
     const KID: &str = "test-key";
 
-    /// The sign-in server's id for the user with this email.
-    fn account(email: &str) -> String {
-        format!("account of {}", email.trim().to_lowercase())
-    }
-
     /// A signing key the test trusts, standing in for the sign-in server.
     pub struct Signer {
         key: Ed25519KeyPair,
@@ -146,7 +141,7 @@ pub(crate) mod tests {
             let enc = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
             let head = enc(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": KID }));
             let claims = enc(json!({
-                "iss": ISSUER, "sub": account(email), "aud": aud, "exp": now + 600, "iat": now,
+                "iss": ISSUER, "sub": "u1", "aud": aud, "exp": now + 600, "iat": now,
                 "email": email, "role": role, "client_id": "test-client"
             }));
             let signing = format!("{head}.{claims}");
@@ -194,7 +189,7 @@ pub(crate) mod tests {
         /// Store a key as the profile page does.
         fn save_key(&self, email: &str, name: &str, value: &str) -> Result<Value, String> {
             let args = json!({ "name": name, "value": value });
-            let id = self.store.lock().unwrap().signed_in(&account(email), email).unwrap();
+            let id = self.store.lock().unwrap().signed_in(store::GOOGLE, email).unwrap();
             let caller = access::Caller { id, email: email.into(), role: access::Role::Admin };
             ops::call("set_key", args.as_object().unwrap(), &caller, &self.store)
         }

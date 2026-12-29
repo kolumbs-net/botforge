@@ -314,7 +314,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
         "query_database" => {
             let a: QueryDatabase = parse(args)?;
             logged(store, caller, name, None, || {
-                let session = lock().database(me)?.session(Instant::now() + lua::TIME_LIMIT)?;
+                let session = lock().database(me).session(Instant::now() + lua::TIME_LIMIT)?;
                 let records = session.query(&a.sql, &a.values)?;
                 session.commit()?;
                 Ok((json!({ "records": records }), a.sql.clone()))
@@ -549,11 +549,11 @@ fn run_tool(store: &Mutex<Store>, owner: &str, tool: &Tool, arguments: &Value, c
     let ctx = json!({ "bot": tool.bot, "tool": tool.name, "caller": caller.email });
     let source = tool.source.as_deref().unwrap_or_default();
     let failed = |e| format!("tool {} failed: {e}", tool.name);
+    let database = store.lock().unwrap_or_else(|e| e.into_inner()).database(owner);
     let deadline = Instant::now() + lua::TIME_LIMIT;
     let mut session = None;
     let mut query = |sql: &str, values: &[Value]| {
         if session.is_none() {
-            let database = store.lock().unwrap_or_else(|e| e.into_inner()).database(owner)?;
             session = Some(database.session(deadline)?);
         }
         session.as_ref().map_or(Ok(Value::Null), |s| s.query(sql, values))

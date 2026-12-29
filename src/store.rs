@@ -129,12 +129,6 @@ const MIGRATIONS: &[&str] = &[
        ts         INTEGER NOT NULL
      );
      CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
-    // 7: a lasting id for each user, which names their database. The rest
-    // still knows them by the email they sign in with.
-    "CREATE TABLE users (
-       id    TEXT PRIMARY KEY,
-       email TEXT NOT NULL UNIQUE
-     )",
 ];
 
 /// One conversation: between a bot and one person, who may have several.
@@ -360,22 +354,12 @@ impl Store {
         Ok(Self { conn, vault: None, databases })
     }
 
-    /// The id of the user who signs in with `email`. It is made the first time
-    /// it is asked for, and never changes.
-    fn user_id(&self, email: &str) -> Result<String, String> {
-        let find = || self.conn.query_row("SELECT id FROM users WHERE email = ?1", [email], |r| r.get(0)).optional().map_err(db_err);
-        if let Some(id) = find()? {
-            return Ok(id);
-        }
-        self.conn
-            .execute("INSERT OR IGNORE INTO users (id, email) VALUES ('u-' || lower(hex(randomblob(8))), ?1)", [email])
-            .map_err(db_err)?;
-        find()?.ok_or_else(|| "cannot make an id for the user".into())
-    }
-
-    /// The database of a user, in a file named by their id.
-    pub fn database(&self, owner: &str) -> Result<Database, String> {
-        Ok(Database::at(self.databases.join(format!("{}.db", self.user_id(owner)?))))
+    /// The database of a user. The file's name is a hash, as an email address
+    /// can hold characters that a file name cannot.
+    pub fn database(&self, owner: &str) -> Database {
+        let hash = ring::digest::digest(&ring::digest::SHA256, owner.as_bytes());
+        let name: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Database::at(self.databases.join(format!("{name}.db")))
     }
 
     /// The master key that seals API keys; without one, keys cannot be stored.
@@ -1088,29 +1072,6 @@ mod tests {
         assert_eq!((bot.instructions.as_str(), &bot.id), ("Does sums.", &id));
         assert_eq!((bot.provider.as_str(), bot.model.as_str(), bot.key.as_str()), ("openai", "test-model", "work"));
         drop(s);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_users_database_is_named_by_an_id_that_stays() {
-        let dir = std::env::temp_dir().join(format!("botforge-users-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bots.db");
-        let path = path.to_str().unwrap();
-        let run = |sql: &str| {
-            let s = Store::open(path).unwrap();
-            let session = s.database("me@example.org").unwrap().session(std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
-            let found = session.query(sql, &[]).unwrap();
-            session.commit().unwrap();
-            (s.user_id("me@example.org").unwrap(), s.user_id("other@example.org").unwrap(), found)
-        };
-        let (id, other, _) = run("CREATE TABLE notes AS SELECT 'kept' AS text");
-        assert!(id.starts_with("u-") && id.len() == 18 && id != other, "{id} {other}");
-        // After a restart it is the same id, and the same database.
-        assert_eq!(run("SELECT text FROM notes"), (id.clone(), other, serde_json::json!([{ "text": "kept" }])));
-        let files: Vec<_> = std::fs::read_dir(format!("{path}-users")).unwrap().map(|f| f.unwrap().file_name()).collect();
-        assert_eq!(files, [std::ffi::OsString::from(format!("{id}.db"))]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

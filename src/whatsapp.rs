@@ -171,7 +171,7 @@ pub fn call(
     store: &Mutex<Store>,
     meta: &Meta,
 ) -> Result<Value, String> {
-    let me = caller.email.as_str();
+    let me = caller.id.as_str();
     match name {
         "list_whatsapp" => {
             let NoArgs {} = parse(args)?;
@@ -678,7 +678,7 @@ mod tests {
         }
 
         fn bot_id(&self, name: &str) -> String {
-            self.store.lock().unwrap().bot("owner@example.org", name).unwrap().id
+            self.store.lock().unwrap().bot(&owner("owner@example.org").id, name).unwrap().id
         }
 
         /// Post what Meta would, signed with `secret`; the status that comes back.
@@ -720,7 +720,7 @@ mod tests {
     }
 
     fn owner(email: &str) -> Caller {
-        Caller { email: email.into(), role: Role::Admin }
+        Caller::named(email, Role::Admin)
     }
 
     fn text(id: &str, from: Value, words: &str) -> Value {
@@ -805,7 +805,8 @@ mod tests {
         let bodies = |answers: Vec<Value>| answers.iter().map(|a| a["text"]["body"].clone()).collect::<Vec<_>>();
         assert_eq!(bodies(world.answers(2).await), [json!("This chat is saved."), json!(SORRY)]);
         // Once they have talked, they get only the answer.
-        let talk = Conversation { owner: "owner@example.org", bot: "host", talker: TALKER, name: ANNA };
+        let owner = owner("owner@example.org").id;
+        let talk = Conversation { owner: &owner, bot: "host", talker: TALKER, name: ANNA };
         world.store.lock().unwrap().remember(talk, "hi", "hello").unwrap();
         world.post("host", SECRET, text("m2", json!({ "from": ANNA }), "hi")).await;
         assert_eq!(world.answers(3).await.len(), 3);

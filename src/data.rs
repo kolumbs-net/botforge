@@ -7,7 +7,7 @@
 //! transaction that makes a call all or nothing, or lift the limits on time
 //! and size.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -61,9 +61,11 @@ impl Database {
     /// and nothing it changes stays without [`Session::commit`].
     pub fn session(&self, deadline: Instant) -> Result<Session, String> {
         if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)
-                .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
-                .map_err(|e| format!("cannot make the folder for databases: {e}"))?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| format!("cannot make the user's folder: {e}"))?;
         }
         let conn = Connection::open(&self.path).map_err(text)?;
         std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600))

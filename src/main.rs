@@ -33,13 +33,12 @@ async fn main() {
     let addr = var("BOTFORGE_ADDR", "127.0.0.1:9700");
 
     let vault = keys::Vault::from_env().unwrap_or_else(|e| fatal(&e));
-    let rotating = vault.as_ref().is_some_and(keys::Vault::has_previous);
     let store = Store::open(&db)
         .unwrap_or_else(|e| fatal(&format!("cannot open {db}: {e}")))
         .with_vault(vault);
-    if rotating {
-        let (rotated, unreadable) = store.rotate().unwrap_or_else(|e| fatal(&format!("key rotation failed: {e}")));
-        eprintln!("botforge: master key rotation: {rotated} keys sealed again, {unreadable} open with neither key");
+    let (rotated, unreadable) = store.rotate().unwrap_or_else(|e| fatal(&format!("sealing keys again failed: {e}")));
+    if rotated + unreadable > 0 {
+        eprintln!("botforge: API keys: {rotated} sealed again, {unreadable} do not open with any master key");
     }
 
     let store = Arc::new(Mutex::new(store));
@@ -84,7 +83,7 @@ fn app(store: Arc<Mutex<Store>>, auth: Auth, meta: Meta) -> Router {
         .nest_service(
             "/mcp",
             tower::ServiceBuilder::new()
-                .layer(axum::middleware::from_fn_with_state(auth.clone(), access::require_caller))
+                .layer(axum::middleware::from_fn_with_state((auth.clone(), store.clone()), access::require_caller))
                 .service(mcp),
         )
         .with_state(auth)
@@ -112,6 +111,11 @@ pub(crate) mod tests {
     pub const ISSUER: &str = "https://auth.test";
     pub const BASE: &str = "https://bots.test/botforge";
     const KID: &str = "test-key";
+
+    /// The sign-in server's id for the user with this email.
+    fn account(email: &str) -> String {
+        format!("account of {}", email.trim().to_lowercase())
+    }
 
     /// A signing key the test trusts, standing in for the sign-in server.
     pub struct Signer {
@@ -143,7 +147,7 @@ pub(crate) mod tests {
             let enc = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
             let head = enc(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": KID }));
             let claims = enc(json!({
-                "iss": ISSUER, "sub": "u1", "aud": aud, "exp": now + 600, "iat": now,
+                "iss": ISSUER, "sub": account(email), "aud": aud, "exp": now + 600, "iat": now,
                 "email": email, "role": role, "client_id": "test-client"
             }));
             let signing = format!("{head}.{claims}");
@@ -191,7 +195,8 @@ pub(crate) mod tests {
         /// Store a key as the profile page does.
         fn save_key(&self, email: &str, name: &str, value: &str) -> Result<Value, String> {
             let args = json!({ "name": name, "value": value });
-            let caller = access::Caller { email: email.into(), role: access::Role::Admin };
+            let id = self.store.lock().unwrap().signed_in(&account(email), email).unwrap();
+            let caller = access::Caller { id, email: email.into(), role: access::Role::Admin };
             ops::call("set_key", args.as_object().unwrap(), &caller, &self.store)
         }
 

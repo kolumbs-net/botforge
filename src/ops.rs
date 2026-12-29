@@ -198,13 +198,13 @@ pub struct Activity {
 }
 
 pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mutex<Store>) -> Result<Value, String> {
-    let me = caller.email.as_str();
+    let me = caller.id.as_str();
     let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
     match name {
         "list_bots" => {
             let NoArgs {} = parse(args)?;
             let store = lock();
-            Ok(json!({ "bots": store.bots(me)?, "shared_with_you": store.shared_with(me)? }))
+            Ok(json!({ "bots": store.bots(me)?, "shared_with_you": store.shared_with(me, &caller.email)? }))
         }
         "create_bot" => {
             let a: CreateBot = parse(args)?;
@@ -340,7 +340,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             }
             // An id has a hyphen and a name cannot, so the two never mix.
             let (owner, bot) = if a.bot.starts_with("b-") {
-                lock().bot_open_to(me, &a.bot)?
+                lock().bot_open_to(me, &caller.email, &a.bot)?
             } else {
                 (me.to_string(), checked("bot", a.bot)?)
             };
@@ -439,7 +439,7 @@ pub fn answer_guest(
     op: &str,
     message: &str,
 ) -> Option<String> {
-    let caller = Caller { email: guest.into(), role: Role::Reader };
+    let caller = Caller { id: guest.into(), email: guest.into(), role: Role::Reader };
     let outcome = logged_for(store, talk.owner, &caller, op, Some(talk.bot), || {
         ask_knowing(store, talk.owner, talk.bot, Some(talk), about, message, &caller, Provider::call)
     });
@@ -582,7 +582,7 @@ pub fn logged(
     bot: Option<&str>,
     f: impl FnOnce() -> Result<(Value, String), String>,
 ) -> Result<Value, String> {
-    logged_for(store, &caller.email, caller, op, bot, f)
+    logged_for(store, &caller.id, caller, op, bot, f)
 }
 
 /// The same, in the log of `owner`, whose bot `caller` is using.
@@ -690,7 +690,7 @@ mod tests {
     const ADD: &str = "function handler(ctx, params) return params.a + params.b end";
 
     fn admin() -> Caller {
-        Caller { email: "admin@example.org".into(), role: Role::Admin }
+        Caller::named("admin@example.org", Role::Admin)
     }
 
     fn store() -> Mutex<Store> {
@@ -977,13 +977,13 @@ mod tests {
         let err = go(&s, "ask_bot", ask.clone()).unwrap_err();
         assert!(err.contains("as openai on botforge's profile page"), "{err}");
 
-        let other = Caller { email: "other@example.org".into(), role: Role::Admin };
+        let other = Caller::named("other@example.org", Role::Admin);
         let err = call("ask_bot", ask.as_object().unwrap(), &other, &s).unwrap_err();
         assert_eq!(err, "no bot named calculator");
     }
 
     fn user(email: &str, role: Role) -> Caller {
-        Caller { email: email.into(), role }
+        Caller::named(email, role)
     }
 
     fn as_user(s: &Mutex<Store>, who: &Caller, name: &str, args: Value) -> Result<Value, String> {
@@ -1038,6 +1038,7 @@ mod tests {
         let s = calculator();
         let id = id_of(&s, "calculator");
         let anna = user("anna@example.org", Role::Admin);
+        s.lock().unwrap().add_user(&admin().id, &admin().email);
         go(&s, "set_access", json!({ "bot": "calculator", "signed_in": "listed", "people": ["anna@example.org"] })).unwrap();
         let seen = as_user(&s, &anna, "list_bots", json!({})).unwrap();
         assert_eq!(seen["shared_with_you"], json!([{ "id": id, "name": "calculator", "owner": "admin@example.org" }]));
@@ -1091,7 +1092,7 @@ mod tests {
                 assert_eq!(body["system"], json!(system));
                 Ok(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "ok" }] }))
             };
-            ask_knowing(&s, "admin@example.org", "helper", None, about, "hi", &admin(), send).unwrap();
+            ask_knowing(&s, &admin().id, "helper", None, about, "hi", &admin(), send).unwrap();
         }
     }
 
@@ -1111,8 +1112,8 @@ mod tests {
                 }
                 Ok(json!({ "stop_reason": "end_turn", "content": [{ "type": "text", "text": format!("re: {message}") }] }))
             };
-            let talk = Conversation { owner: &me.email, bot: "helper", talker: &me.email, name: "t" };
-            ask(&s, &me.email, "helper", Some(talk), message, &me, send).unwrap();
+            let talk = Conversation { owner: &me.id, bot: "helper", talker: &me.id, name: "t" };
+            ask(&s, &me.id, "helper", Some(talk), message, &me, send).unwrap();
             sent.into_inner()
         };
         let set = |n: u32| go(&s, "set_memory", json!({ "bot": "helper", "messages": n }));

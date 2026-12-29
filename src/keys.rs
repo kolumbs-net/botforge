@@ -37,10 +37,6 @@ impl Vault {
         Ok(self)
     }
 
-    pub fn has_previous(&self) -> bool {
-        self.previous.is_some()
-    }
-
     pub fn from_hex(hex: &str) -> Result<Self, String> {
         Ok(Self { key: parse_key(hex)?, previous: None, rng: SystemRandom::new() })
     }

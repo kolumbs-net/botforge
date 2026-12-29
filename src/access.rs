@@ -2,7 +2,7 @@
 //! one sign-in server (OAuth 2.1, checked offline with `auth::check`), and the
 //! token's role decides which tools the caller may use.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use auth::check::{self, Verifier};
 use axum::extract::{Request, State};
@@ -10,6 +10,8 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+
+use crate::store::Store;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -19,8 +21,20 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
+    /// Who they are in botforge, whatever their email: what they build belongs
+    /// to this id.
+    pub id: String,
+    /// How people know them.
     pub email: String,
     pub role: Role,
+}
+
+#[cfg(test)]
+impl Caller {
+    /// Someone for a test that does not sign in.
+    pub fn named(email: &str, role: Role) -> Self {
+        Self { id: format!("id of {email}"), email: email.into(), role }
+    }
 }
 
 pub struct Auth {
@@ -60,8 +74,9 @@ impl Auth {
     }
 
     /// The caller behind an `Authorization` header value. `Ok(None)` means no
-    /// header at all, so the client is told where to sign in.
-    pub fn caller(&self, authorization: Option<&str>) -> Result<Option<Caller>, String> {
+    /// header at all, so the client is told where to sign in. Someone new
+    /// becomes a user of the store.
+    pub fn caller(&self, authorization: Option<&str>, store: &Mutex<Store>) -> Result<Option<Caller>, String> {
         let Some(header) = authorization else {
             return Ok(None);
         };
@@ -78,13 +93,12 @@ impl Auth {
             "reader" => Role::Reader,
             other => return Err(format!("unknown role {other}")),
         };
-        // The email is the owner of everything the user builds, so the same
-        // address always maps to the same space.
         let email = claims.email.trim().to_lowercase();
-        if email.is_empty() {
+        if email.is_empty() || claims.sub.is_empty() {
             return Err("the token names no user".into());
         }
-        Ok(Some(Caller { email, role }))
+        let id = store.lock().unwrap_or_else(|e| e.into_inner()).signed_in(&claims.sub, &email)?;
+        Ok(Some(Caller { id, email, role }))
     }
 
     pub fn metadata(&self) -> Value {
@@ -101,7 +115,7 @@ impl Auth {
 /// Sign-in layer in front of the MCP endpoint: without a token the client is
 /// told where to sign in (401 + `WWW-Authenticate`); with a valid one the
 /// caller travels on the request to the MCP handler.
-pub async fn require_caller(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
+pub async fn require_caller(State((auth, store)): State<(Arc<Auth>, Arc<Mutex<Store>>)>, mut req: Request, next: Next) -> Response {
     let header_value = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -109,7 +123,7 @@ pub async fn require_caller(State(auth): State<Arc<Auth>>, mut req: Request, nex
         .map(str::to_string);
     // Verifying may fetch the sign-in server's keys, a blocking call.
     let checker = auth.clone();
-    let checked = tokio::task::spawn_blocking(move || checker.caller(header_value.as_deref()))
+    let checked = tokio::task::spawn_blocking(move || checker.caller(header_value.as_deref(), &store))
         .await
         .unwrap_or_else(|e| Err(format!("sign-in check failed: {e}")));
     match checked {
@@ -136,16 +150,20 @@ mod tests {
     use super::*;
     use crate::tests::{BASE, Signer};
 
+    fn store() -> Mutex<Store> {
+        Mutex::new(Store::open(":memory:").unwrap())
+    }
+
     #[test]
     fn roles_come_from_the_token() {
         let s = Signer::new();
         let auth = s.auth();
-        let admin = auth.caller(Some(&format!("Bearer {}", s.token("admin")))).unwrap().unwrap();
-        assert_eq!(admin, Caller { email: "admin@example.org".into(), role: Role::Admin });
-        let reader = auth.caller(Some(&format!("Bearer {}", s.token("reader")))).unwrap().unwrap();
+        let admin = auth.caller(Some(&format!("Bearer {}", s.token("admin"))), &store()).unwrap().unwrap();
+        assert_eq!((admin.email.as_str(), admin.role), ("admin@example.org", Role::Admin));
+        let reader = auth.caller(Some(&format!("Bearer {}", s.token("reader"))), &store()).unwrap().unwrap();
         assert_eq!(reader.role, Role::Reader);
         assert!(Role::Admin > Role::Reader);
-        let err = auth.caller(Some(&format!("Bearer {}", s.token("Admin")))).unwrap_err();
+        let err = auth.caller(Some(&format!("Bearer {}", s.token("Admin"))), &store()).unwrap_err();
         assert!(err.contains("unknown role"), "{err}");
     }
 
@@ -154,16 +172,16 @@ mod tests {
         let s = Signer::new();
         let auth = s.auth();
         assert_eq!(auth.resource, format!("{BASE}/mcp"));
-        assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(&format!("{BASE}/mcp/"), "admin")))).is_ok());
-        assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(BASE, "admin")))).is_err());
+        assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(&format!("{BASE}/mcp/"), "admin"))), &store()).is_ok());
+        assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(BASE, "admin"))), &store()).is_err());
     }
 
     #[test]
     fn without_an_issuer_every_token_is_refused() {
         let s = Signer::new();
         let auth = Auth::new(BASE, None, |_, _| unreachable!());
-        let err = auth.caller(Some(&format!("Bearer {}", s.token("admin")))).unwrap_err();
+        let err = auth.caller(Some(&format!("Bearer {}", s.token("admin"))), &store()).unwrap_err();
         assert!(err.contains("not configured"), "{err}");
-        assert_eq!(auth.caller(None), Ok(None));
+        assert_eq!(auth.caller(None, &store()), Ok(None));
     }
 }

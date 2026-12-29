@@ -18,8 +18,6 @@ use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Connection, ErrorCode, params_from_iter};
 use serde_json::{Map, Value, json};
 
-const PAGE: u32 = 4096;
-const MAX_FILE: u32 = 50 * 1024 * 1024;
 /// The most one statement may return, and the longest single value or statement.
 const MAX_RESULT: usize = 1024 * 1024;
 
@@ -39,7 +37,7 @@ const PRAGMAS: [&str; 8] = [
 fn text(e: rusqlite::Error) -> String {
     match e.sqlite_error_code() {
         Some(ErrorCode::OperationInterrupted) => "time limit reached".into(),
-        Some(ErrorCode::DiskFull) => format!("the database is full: at most {MAX_FILE} bytes"),
+        Some(ErrorCode::DiskFull) => "no space left on the server's disk".into(),
         Some(ErrorCode::DatabaseBusy) => "the database is busy, try again".into(),
         Some(ErrorCode::AuthorizationForStatementDenied) => {
             "not possible here: other files, settings (PRAGMA) and transactions; each call is one transaction already".into()
@@ -93,7 +91,6 @@ pub struct Session {
 impl Session {
     fn start(conn: Connection, deadline: Instant) -> rusqlite::Result<Self> {
         conn.busy_timeout(deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))?;
-        conn.pragma_update_and_check(None, "max_page_count", MAX_FILE / PAGE, |_| Ok(()))?;
         conn.pragma_update(None, "foreign_keys", true)?;
         // Not even odd SQL may damage the file itself.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
@@ -264,7 +261,6 @@ mod tests {
             "COMMIT",
             "ROLLBACK",
             "SAVEPOINT a",
-            "PRAGMA max_page_count = 1000000",
             "PRAGMA writable_schema = ON",
             "PRAGMA journal_mode = OFF",
             "PRAGMA temp_store_directory = '/tmp'",
@@ -291,17 +287,5 @@ mod tests {
         let s = w.db.session(started + Duration::from_millis(200)).unwrap();
         assert!(s.query(&format!("{endless} SELECT max(i) AS m FROM n"), &[]).unwrap_err().contains("time limit"));
         assert!(started.elapsed() < Duration::from_secs(2));
-    }
-
-    #[test]
-    fn a_database_has_a_largest_size() {
-        let w = ledger("size");
-        let s = w.db.session(Instant::now() + Duration::from_secs(20)).unwrap();
-        s.query("CREATE TABLE big (b)", &[]).unwrap();
-        let fill = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60)
-                    INSERT INTO big SELECT zeroblob(1000000) FROM n";
-        assert!(s.query(fill, &[]).unwrap_err().contains("full"));
-        drop(s);
-        assert_eq!(entries(&w), 1);
     }
 }

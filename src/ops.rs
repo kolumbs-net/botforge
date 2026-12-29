@@ -83,15 +83,14 @@ pub struct DefineTool {
     /// state, at most 16 MB of memory and 2 seconds.
     ///
     /// To keep things between calls, use the user's database, a SQLite database that the tools of
-    /// all their bots share. At the top of the script, outside handler, make each statement the tool
-    /// needs, with ? for every value: local find = db.query("SELECT name, phone FROM contacts WHERE
-    /// name LIKE ?"). Inside handler, call it with the values: find("%" .. params.name .. "%"). It
-    /// returns a list of records, each a table by column name. db.query is refused inside handler, so
-    /// that what people write can never become SQL: a table or column name, a sort order or a number
-    /// of ? cannot depend on params. Make one statement per case and choose between them, use
-    /// (?1 IS NULL OR name = ?1) for an optional filter, and call the statement once per item of a
-    /// list. Tools make their own tables, for example with CREATE TABLE IF NOT EXISTS, called in
-    /// handler before the others. A missing value is nil. RETURNING gives back what INSERT, UPDATE or DELETE changed. REFERENCES
+    /// all their bots share: db.query(sql, ...) runs one statement and returns a list of records,
+    /// each a table by column name. Tools make their own tables, for example with CREATE TABLE IF NOT
+    /// EXISTS before using them. Pass every value as ?, as in
+    /// db.query("SELECT name, phone FROM contacts WHERE name LIKE ?", "%" .. params.name .. "%").
+    /// Never join params or any other text from outside into the SQL: whoever writes to the bot
+    /// could then read, change or delete everything in the database. Where ? cannot stand, as for a
+    /// column to sort by, choose between names written in the script.
+    /// A missing value is nil. RETURNING gives back what INSERT, UPDATE or DELETE changed. REFERENCES
     /// is enforced. Each call is one transaction: if it ends in an error, it changes nothing. Not
     /// possible: BEGIN and COMMIT, ATTACH, and most PRAGMAs. LIKE and lower() know only the letters
     /// a-z without accents.
@@ -1134,15 +1133,11 @@ mod tests {
     /// `calculator` with a tool that saves a contact, and fails after that if told to.
     fn with_contacts() -> Mutex<Store> {
         let s = calculator();
-        define(&s, json!({ "name": "save", "source": "
-        local setup = db.query('CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT)')
-        local add = db.query('INSERT INTO contacts (name, phone) VALUES (?, ?)')
-        local count = db.query('SELECT count(*) AS n FROM contacts')
-        function handler(ctx, p)
-            setup()
-            add(p.name, p.phone)
+        define(&s, json!({ "name": "save", "source": "function handler(ctx, p)
+            db.query('CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT)')
+            db.query('INSERT INTO contacts (name, phone) VALUES (?, ?)', p.name, p.phone)
             if p.fail then error('boom') end
-            return count()[1].n
+            return db.query('SELECT count(*) AS n FROM contacts')[1].n
         end" }))
         .unwrap();
         s
@@ -1166,21 +1161,12 @@ mod tests {
     }
 
     #[test]
-    fn an_injection_is_saved_as_a_plain_name() {
+    fn sql_in_a_value_stays_a_value() {
         let s = with_contacts();
-        save(&s, json!({ "name": "Anna", "phone": "+1" })).unwrap();
         let evil = "x', ''); DROP TABLE contacts; --";
-        assert_eq!(save(&s, json!({ "name": evil })), Ok(json!(2)));
-        define(&s, json!({ "name": "find", "source": "
-        local find = db.query('SELECT name, phone FROM contacts WHERE name = ?1 OR (?2 IS NOT NULL AND phone = ?2)')
-        function handler(ctx, p) return find(p.name, p.phone) end" }))
-        .unwrap();
-        let find = |name: &str| {
-            go(&s, "test_tool", json!({ "bot": "calculator", "name": "find", "arguments": { "name": name } })).unwrap()["result"].clone()
-        };
-        assert_eq!(find("Anna"), json!([{ "name": "Anna", "phone": "+1" }]));
-        assert_eq!(find(evil)[0]["name"], json!(evil));
-        assert_eq!(find("' OR '1'='1").as_array().map_or(0, Vec::len), 0);
+        assert_eq!(save(&s, json!({ "name": evil })), Ok(json!(1)));
+        let saved = go(&s, "query_database", json!({ "sql": "SELECT name FROM contacts WHERE name = ?", "values": [evil] })).unwrap();
+        assert_eq!(saved["records"], json!([{ "name": evil }]));
     }
 
     #[test]

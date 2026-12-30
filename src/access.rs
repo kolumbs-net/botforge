@@ -11,7 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
-use crate::store::{GOOGLE, Store};
+use crate::store::Store;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
@@ -21,11 +21,13 @@ pub enum Role {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
-    /// Who they are in botforge, whatever their email: what they build belongs
-    /// to this id.
+    /// Who they are, whatever their email: a UUID from the sign-in server.
+    /// What they build belongs to this id.
     pub id: String,
-    /// How people know them.
+    /// Their main email: how people know them.
     pub email: String,
+    /// All their emails, the main one too: a bot shared with any is shared with them.
+    pub emails: Vec<String>,
     pub role: Role,
 }
 
@@ -33,7 +35,7 @@ pub struct Caller {
 impl Caller {
     /// Someone for a test that does not sign in.
     pub fn named(email: &str, role: Role) -> Self {
-        Self { id: format!("id of {email}"), email: email.into(), role }
+        Self { id: format!("id of {email}"), email: email.into(), emails: vec![email.into()], role }
     }
 }
 
@@ -74,8 +76,8 @@ impl Auth {
     }
 
     /// The caller behind an `Authorization` header value. `Ok(None)` means no
-    /// header at all, so the client is told where to sign in. Someone new
-    /// becomes a user of the store.
+    /// header at all, so the client is told where to sign in. The store
+    /// learns who has signed in.
     pub fn caller(&self, authorization: Option<&str>, store: &Mutex<Store>) -> Result<Option<Caller>, String> {
         let Some(header) = authorization else {
             return Ok(None);
@@ -93,12 +95,15 @@ impl Auth {
             "reader" => Role::Reader,
             other => return Err(format!("unknown role {other}")),
         };
-        let email = claims.email.trim().to_lowercase();
-        if email.is_empty() {
-            return Err("the token names no user".into());
-        }
-        let id = store.lock().unwrap_or_else(|e| e.into_inner()).signed_in(GOOGLE, &email)?;
-        Ok(Some(Caller { id, email, role }))
+        // Tokens from before users had a UUID list no emails; their `sub` is
+        // only a number.
+        let tidy = |email: &String| email.trim().to_lowercase();
+        let emails: Vec<String> = claims.emails.iter().map(tidy).filter(|e| !e.is_empty()).collect();
+        let Some(email) = emails.first().cloned().filter(|_| !claims.sub.is_empty()) else {
+            return Err("the token does not say who the user is; sign in again".into());
+        };
+        store.lock().unwrap_or_else(|e| e.into_inner()).signed_in(&claims.sub, &emails)?;
+        Ok(Some(Caller { id: claims.sub, email, emails, role }))
     }
 
     pub fn metadata(&self) -> Value {
@@ -174,6 +179,24 @@ mod tests {
         assert_eq!(auth.resource, format!("{BASE}/mcp"));
         assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(&format!("{BASE}/mcp/"), "admin"))), &store()).is_ok());
         assert!(auth.caller(Some(&format!("Bearer {}", s.token_for(BASE, "admin"))), &store()).is_err());
+    }
+
+    #[test]
+    fn who_someone_is_comes_from_the_id_not_the_email() {
+        let s = Signer::new();
+        let (auth, store) = (s.auth(), store());
+        let caller = |sub: &str, emails: Value| {
+            auth.caller(Some(&format!("Bearer {}", s.sign(sub, "new@example.org", emails, "admin"))), &store)
+        };
+        store.lock().unwrap().create_bot("anna@example.org", "helper", "").unwrap();
+        // The bot she made while things belonged to emails is hers.
+        let anna = caller("uuid-1", json!(["New@example.org", "anna@example.org"])).unwrap().unwrap();
+        assert_eq!((anna.id.as_str(), anna.email.as_str()), ("uuid-1", "new@example.org"));
+        assert_eq!(store.lock().unwrap().bots(&anna.id).unwrap().len(), 1);
+        let later = caller("uuid-2", json!(["anna@example.org"])).unwrap().unwrap();
+        assert!(store.lock().unwrap().bots(&later.id).unwrap().is_empty());
+        // From before the sign-in server gave ids: only a number, no list.
+        assert!(caller("1", json!([])).unwrap_err().contains("sign in again"));
     }
 
     #[test]

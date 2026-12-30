@@ -179,7 +179,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
         "list_bots" => {
             let NoArgs {} = parse(args)?;
             let store = lock();
-            Ok(json!({ "bots": store.bots(me)?, "shared_with_you": store.shared_with(me)? }))
+            Ok(json!({ "bots": store.bots(me)?, "shared_with_you": store.shared_with(me, &caller.emails)? }))
         }
         "create_bot" => {
             let a: CreateBot = parse(args)?;
@@ -306,7 +306,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             }
             // An id has a hyphen and a name cannot, so the two never mix.
             let (owner, bot) = if a.bot.starts_with("b-") {
-                lock().bot_open_to(me, &a.bot)?
+                lock().bot_open_to(me, &caller.emails, &a.bot)?
             } else {
                 (me.to_string(), checked("bot", a.bot)?)
             };
@@ -405,7 +405,7 @@ pub fn answer_guest(
     op: &str,
     message: &str,
 ) -> Option<String> {
-    let caller = Caller { id: guest.into(), email: guest.into(), role: Role::Reader };
+    let caller = Caller { id: guest.into(), email: guest.into(), emails: vec![], role: Role::Reader };
     let outcome = logged_for(store, talk.owner, &caller, op, Some(talk.bot), || {
         ask_knowing(store, talk.owner, talk.bot, Some(talk), about, message, &caller, Provider::call)
     });
@@ -939,7 +939,7 @@ mod tests {
     }
 
     fn as_user(s: &Mutex<Store>, who: &Caller, name: &str, args: Value) -> Result<Value, String> {
-        s.lock().unwrap().add_user(&who.id, &who.email);
+        s.lock().unwrap().signed_in(&who.id, &who.emails).unwrap();
         call(name, args.as_object().unwrap(), who, s)
     }
 
@@ -991,7 +991,7 @@ mod tests {
         let s = calculator();
         let id = id_of(&s, "calculator");
         let anna = user("anna@example.org", Role::Admin);
-        s.lock().unwrap().add_user(&admin().id, &admin().email);
+        s.lock().unwrap().signed_in(&admin().id, &admin().emails).unwrap();
         go(&s, "set_access", json!({ "bot": "calculator", "signed_in": "listed", "people": ["anna@example.org"] })).unwrap();
         let seen = as_user(&s, &anna, "list_bots", json!({})).unwrap();
         assert_eq!(seen["shared_with_you"], json!([{ "id": id, "name": "calculator", "owner": "admin@example.org" }]));

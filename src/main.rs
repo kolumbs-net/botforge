@@ -32,12 +32,13 @@ async fn main() {
     let addr = var("BOTFORGE_ADDR", "127.0.0.1:9700");
 
     let vault = keys::Vault::from_env().unwrap_or_else(|e| fatal(&e));
+    let rotating = vault.as_ref().is_some_and(keys::Vault::has_previous);
     let store = Store::open(&db)
         .unwrap_or_else(|e| fatal(&format!("cannot open {db}: {e}")))
         .with_vault(vault);
-    let (rotated, unreadable) = store.rotate().unwrap_or_else(|e| fatal(&format!("sealing keys again failed: {e}")));
-    if rotated + unreadable > 0 {
-        eprintln!("botforge: API keys: {rotated} sealed again, {unreadable} do not open with any master key");
+    if rotating {
+        let (rotated, unreadable) = store.rotate().unwrap_or_else(|e| fatal(&format!("key rotation failed: {e}")));
+        eprintln!("botforge: master key rotation: {rotated} keys sealed again, {unreadable} open with neither key");
     }
 
     let store = Arc::new(Mutex::new(store));
@@ -137,11 +138,20 @@ pub(crate) mod tests {
         }
 
         fn token_full(&self, aud: &str, email: &str, role: &str) -> String {
+            self.sign_for(aud, &format!("id of {}", email.trim().to_lowercase()), email, json!([email]), role)
+        }
+
+        /// A token that says all this about its user.
+        pub fn sign(&self, sub: &str, email: &str, emails: Value, role: &str) -> String {
+            self.sign_for(&format!("{BASE}/mcp"), sub, email, emails, role)
+        }
+
+        fn sign_for(&self, aud: &str, sub: &str, email: &str, emails: Value, role: &str) -> String {
             let now = chrono::Utc::now().timestamp();
             let enc = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
             let head = enc(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": KID }));
             let claims = enc(json!({
-                "iss": ISSUER, "sub": "u1", "aud": aud, "exp": now + 600, "iat": now,
+                "iss": ISSUER, "sub": sub, "emails": emails, "aud": aud, "exp": now + 600, "iat": now,
                 "email": email, "role": role, "client_id": "test-client"
             }));
             let signing = format!("{head}.{claims}");
@@ -189,8 +199,7 @@ pub(crate) mod tests {
         /// Store a key as the profile page does.
         fn save_key(&self, email: &str, name: &str, value: &str) -> Result<Value, String> {
             let args = json!({ "name": name, "value": value });
-            let id = self.store.lock().unwrap().signed_in(store::GOOGLE, email).unwrap();
-            let caller = access::Caller { id, email: email.into(), role: access::Role::Admin };
+            let caller = access::Caller::named(email, access::Role::Admin);
             ops::call("set_key", args.as_object().unwrap(), &caller, &self.store)
         }
 

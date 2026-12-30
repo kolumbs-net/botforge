@@ -1,5 +1,5 @@
 //! SQLite: bots, their tools, and the activity log. Every row belongs to one
-//! owner, by their id in `users`, and every query is scoped to it. The exceptions
+//! owner, by their id at the sign-in server, and every query is scoped to it. The exceptions
 //! are [`Store::bot_open_to`] and [`Store::shared_with`], which reach a bot its
 //! owner has opened to others: they may ask it, never see inside or change it;
 //! and [`Store::line_of_bot`], for the messages that come from WhatsApp.
@@ -127,44 +127,15 @@ const MIGRATIONS: &[&str] = &[
        ts         INTEGER NOT NULL
      );
      CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
-    // 7: users, each with a lasting id (a random UUID). Until now everything
-    // belonged to an email; from here on `owner` is a user's id, and so is
-    // `talker` for someone signed in. `sign_ins` holds the ways each user is
-    // recognised: a provider, and what they are called there (for Google,
-    // their email). Elsewhere emails remain where they name someone to a
-    // person: who a bot is shared with, and the log.
-    "PRAGMA defer_foreign_keys = ON;
-     CREATE TABLE users (
-       id      TEXT PRIMARY KEY DEFAULT (
-         lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-' ||
-         substr('89ab', 1 + (random() & 3), 1) || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))),
-       email   TEXT NOT NULL
-     );
-     INSERT INTO users (email)
-       SELECT owner FROM bots UNION SELECT owner FROM keys UNION SELECT owner FROM activity UNION
-       SELECT owner FROM whatsapp UNION SELECT talker FROM messages WHERE talker LIKE '%@%';
-     CREATE TABLE sign_ins (
-       provider TEXT NOT NULL,
-       name     TEXT NOT NULL,
-       user     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-       PRIMARY KEY (provider, name)
-     );
-     CREATE INDEX sign_ins_user ON sign_ins(user);
-     INSERT INTO sign_ins SELECT 'google', email, id FROM users;
-     UPDATE bots SET owner = (SELECT id FROM users WHERE email = owner);
-     UPDATE tools SET owner = (SELECT id FROM users WHERE email = owner);
-     UPDATE keys SET owner = (SELECT id FROM users WHERE email = owner);
-     UPDATE activity SET owner = (SELECT id FROM users WHERE email = owner);
-     UPDATE bot_people SET owner = (SELECT id FROM users WHERE email = owner);
-     UPDATE messages SET owner = (SELECT id FROM users WHERE email = owner);
-     UPDATE messages SET talker = (SELECT id FROM users WHERE email = talker) WHERE talker LIKE '%@%';
-     UPDATE whatsapp SET owner = (SELECT id FROM users WHERE email = owner);
-     ALTER TABLE users DROP COLUMN email",
+    // 7: who has signed in: their lasting id, a UUID from the sign-in server,
+    // and their emails as of then, the main one first. What a person has
+    // belongs to that id. Until now it belonged to their email, and it still
+    // does until they next sign in: see `Store::signed_in`.
+    "CREATE TABLE users (
+       id     TEXT PRIMARY KEY,
+       emails TEXT NOT NULL
+     )",
 ];
-
-/// The one provider that the sign-in server uses today. It does not say which
-/// one a person came from; it must once there is a second.
-pub const GOOGLE: &str = "google";
 
 /// One conversation: between a bot and one person, who may have several.
 #[derive(Clone, Copy)]
@@ -220,7 +191,7 @@ pub struct Access {
 pub struct SharedBot {
     pub id: String,
     pub name: String,
-    /// The first of their emails.
+    /// Their main email.
     pub owner: String,
 }
 
@@ -389,22 +360,67 @@ impl Store {
         self
     }
 
-    /// The id of the user who has just signed in with `provider`, where they
-    /// are known as `name`. A sign-in that is nobody's yet makes a new user.
-    pub fn signed_in(&self, provider: &str, name: &str) -> Result<String, String> {
-        let known = self
+    /// Someone has signed in: `id` is who they are, `emails` are theirs, the
+    /// main one first. What still belongs to one of those emails becomes theirs.
+    pub fn signed_in(&self, id: &str, emails: &[String]) -> Result<(), String> {
+        let now = serde_json::json!(emails).to_string();
+        let before: Option<String> = self
             .conn
-            .query_row("SELECT user FROM sign_ins WHERE provider = ?1 AND name = ?2", [provider, name], |r| r.get(0))
+            .query_row("SELECT emails FROM users WHERE id = ?1", [id], |r| r.get(0))
             .optional()
             .map_err(db_err)?;
-        if let Some(id) = known {
-            return Ok(id);
+        if before.as_ref() == Some(&now) {
+            return Ok(());
         }
+        for email in emails {
+            self.take_over(id, email)?;
+        }
+        self.conn
+            .execute("INSERT INTO users (id, emails) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET emails = excluded.emails", [id, &now])
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
+    /// Give what belongs to `email` to the user `id`, all of it or nothing.
+    fn take_over(&self, id: &str, email: &str) -> Result<(), String> {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        let id: String = tx.query_row("INSERT INTO users DEFAULT VALUES RETURNING id", [], |r| r.get(0)).map_err(db_err)?;
-        tx.execute("INSERT INTO sign_ins (provider, name, user) VALUES (?1, ?2, ?3)", [provider, name, &id]).map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(id)
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON").map_err(db_err)?;
+        // An API key only opens for the owner it was sealed for.
+        let keys: Vec<(String, Vec<u8>)> = {
+            let mut stmt = tx.prepare("SELECT name, sealed FROM keys WHERE owner = ?1").map_err(db_err)?;
+            let rows = stmt.query_map([email], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
+            rows.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        for (name, sealed) in keys {
+            let vault = self.vault.as_ref().ok_or("this server has no master key, so your API keys cannot be moved to your user yet")?;
+            // One that does not open was of no use before either.
+            if let Ok(plain) = vault.open(email, &name, &sealed) {
+                let sealed = vault.seal(id, &name, &plain)?;
+                tx.execute("UPDATE keys SET sealed = ?3 WHERE owner = ?1 AND name = ?2", params![email, name, sealed]).map_err(db_err)?;
+            }
+        }
+        for (table, column) in [
+            ("bots", "owner"),
+            ("tools", "owner"),
+            ("keys", "owner"),
+            ("activity", "owner"),
+            ("bot_people", "owner"),
+            ("messages", "owner"),
+            ("messages", "talker"),
+            ("whatsapp", "owner"),
+        ] {
+            let moved = tx.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2"), [id, email]);
+            if let Err(rusqlite::Error::SqliteFailure(e, _)) = &moved
+                && e.code == rusqlite::ErrorCode::ConstraintViolation
+            {
+                // They have a bot or key of the same name under another email
+                // already. Nobody loses anything: this one stays as it was.
+                eprintln!("botforge: what belongs to {email} stays there: user {id} has the same names in {table}");
+                return tx.rollback().map_err(db_err);
+            }
+            moved.map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
     }
 
     /// Store an API key, sealed with the master key, or replace one of the same name.
@@ -469,25 +485,24 @@ impl Store {
             .map_err(db_err)
     }
 
-    /// Seal again, with the current master key and for its owner's id, every
-    /// key that only the previous master key opens, or that was sealed for its
-    /// owner's email, as they were before users had ids. Returns how many were sealed again and how many
+    /// Seal again with the current master key every key that only the
+    /// previous one opens. Returns how many were sealed again and how many
     /// opened with neither (left as they are).
     pub fn rotate(&self) -> Result<(usize, usize), String> {
         let Some(vault) = self.vault.as_ref() else {
             return Ok((0, 0));
         };
-        let rows: Vec<(String, String, Vec<u8>, String)> = {
-            let mut stmt = self.conn.prepare("SELECT owner, name, sealed, coalesce((SELECT name FROM sign_ins WHERE user = owner AND provider = 'google' ORDER BY rowid LIMIT 1), '') FROM keys").map_err(db_err)?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(db_err)?;
+        let rows: Vec<(String, String, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare("SELECT owner, name, sealed FROM keys").map_err(db_err)?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db_err)?;
             rows.collect::<Result<_, _>>().map_err(db_err)?
         };
         let (mut rotated, mut unreadable) = (0, 0);
-        for (owner, name, sealed, email) in rows {
+        for (owner, name, sealed) in rows {
             if vault.open_current(&owner, &name, &sealed).is_ok() {
                 continue;
             }
-            let Ok(plain) = vault.open(&owner, &name, &sealed).or_else(|_| vault.open(&email, &name, &sealed)) else {
+            let Ok(plain) = vault.open(&owner, &name, &sealed) else {
                 unreadable += 1;
                 continue;
             };
@@ -693,16 +708,16 @@ impl Store {
         tx.commit().map_err(db_err)
     }
 
-    /// The owner and name of the bot with this id, if the signed-in user
-    /// `me` may use it. A bot that is closed to them looks like none.
-    pub fn bot_open_to(&self, me: &str, id: &str) -> Result<(String, String), String> {
+    /// The owner and name of the bot with this id, if the signed-in user `me`
+    /// may use it. A bot that is closed to them and their `emails` looks like none.
+    pub fn bot_open_to(&self, me: &str, emails: &[String], id: &str) -> Result<(String, String), String> {
         self.conn
             .query_row(
                 "SELECT owner, name FROM bots b WHERE id = ?1 AND (
                    owner = ?2 OR signed_in = 'anyone' OR (signed_in = 'listed' AND EXISTS (
-                     SELECT 1 FROM bot_people p JOIN sign_ins s ON s.provider = 'google' AND s.name = p.email
-                     WHERE p.owner = b.owner AND p.bot = b.name AND s.user = ?2)))",
-                params![id, me],
+                     SELECT 1 FROM bot_people p WHERE p.owner = b.owner AND p.bot = b.name
+                     AND p.email IN (SELECT value FROM json_each(?3)))))",
+                params![id, me, serde_json::json!(emails).to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
@@ -838,21 +853,19 @@ impl Store {
             .map_err(db_err)
     }
 
-    /// Other people's bots that list any email of user `me`. Bots open to anyone signed in
-    /// are not listed: their owner passes on the id.
-    pub fn shared_with(&self, me: &str) -> Result<Vec<SharedBot>, String> {
+    /// Other people's bots that list one of the `emails` of user `me`. Bots open
+    /// to anyone signed in are not listed: their owner passes on the id.
+    pub fn shared_with(&self, me: &str, emails: &[String]) -> Result<Vec<SharedBot>, String> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT DISTINCT b.id, b.name,
-                   coalesce((SELECT name FROM sign_ins WHERE user = b.owner AND provider = 'google' ORDER BY rowid LIMIT 1), '')
+                "SELECT DISTINCT b.id, b.name, coalesce((SELECT emails ->> 0 FROM users WHERE id = b.owner), b.owner)
                  FROM bot_people p JOIN bots b ON b.owner = p.owner AND b.name = p.bot
-                 JOIN sign_ins s ON s.provider = 'google' AND s.name = p.email
-                 WHERE s.user = ?1 AND b.owner != ?1 AND b.signed_in = 'listed' ORDER BY 3, 2",
+                 WHERE p.email IN (SELECT value FROM json_each(?2)) AND b.owner != ?1 AND b.signed_in = 'listed' ORDER BY 3, 2",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map([me], |r| Ok(SharedBot { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)? }))
+            .query_map([me, &serde_json::json!(emails).to_string()], |r| Ok(SharedBot { id: r.get(0)?, name: r.get(1)?, owner: r.get(2)? }))
             .map_err(db_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
@@ -1010,18 +1023,6 @@ fn no_tool(bot: &str, name: &str) -> String {
 }
 
 #[cfg(test)]
-impl Store {
-    pub fn add_user(&self, id: &str, email: &str) {
-        self.conn.execute("INSERT OR IGNORE INTO users (id) VALUES (?1)", [id]).unwrap();
-        self.conn.execute("INSERT OR IGNORE INTO sign_ins VALUES ('google', ?1, ?2)", [email, id]).unwrap();
-    }
-
-    pub fn id_of(&self, email: &str) -> String {
-        self.conn.query_row("SELECT user FROM sign_ins WHERE provider = 'google' AND name = ?1", [email], |r| r.get(0)).unwrap()
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1116,47 +1117,19 @@ mod tests {
             )
             .unwrap();
         let s = Store::open(path).unwrap();
-        let alice = s.id_of("alice");
-        let bot = s.bot(&alice, "calculator").unwrap();
+        let bot = s.bot("alice", "calculator").unwrap();
         assert_eq!((bot.instructions.as_str(), bot.provider.as_str()), ("Does sums.", ""));
         assert_eq!((bot.access.signed_in, bot.access.anonymous), (SignedIn::Nobody, false));
         let id = bot.id;
         assert!(id.starts_with("b-") && id.len() == 18, "{id}");
-        s.set_model(&alice, "calculator", "openai", "test-model", "work").unwrap();
+        s.set_model("alice", "calculator", "openai", "test-model", "work").unwrap();
         drop(s);
         let s = Store::open(path).unwrap();
-        let bot = s.bot(&alice, "calculator").unwrap();
+        let bot = s.bot("alice", "calculator").unwrap();
         assert_eq!((bot.instructions.as_str(), &bot.id), ("Does sums.", &id));
         assert_eq!((bot.provider.as_str(), bot.model.as_str(), bot.key.as_str()), ("openai", "test-model", "work"));
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn one_user_may_have_several_ways_to_sign_in() {
-        let s = Store::open(":memory:").unwrap();
-        let anna = s.signed_in(GOOGLE, "anna@example.org").unwrap();
-        let parts: Vec<_> = anna.split('-').map(str::len).collect();
-        assert_eq!(parts, [8, 4, 4, 4, 12], "{anna}");
-        assert!(anna[14..].starts_with('4') && "89ab".contains(&anna[19..20]), "{anna}");
-        for (provider, name) in [(GOOGLE, "anna@example.com"), ("linkedin", "x-42")] {
-            s.conn.execute("INSERT INTO sign_ins VALUES (?1, ?2, ?3)", [provider, name, &anna]).unwrap();
-        }
-        for (provider, name) in [(GOOGLE, "anna@example.org"), (GOOGLE, "anna@example.com"), ("linkedin", "x-42")] {
-            assert_eq!(s.signed_in(provider, name).unwrap(), anna);
-        }
-        // The same name elsewhere is not the same sign-in.
-        let ben = s.signed_in(GOOGLE, "ben@example.org").unwrap();
-        assert!(ben != anna && s.signed_in(GOOGLE, "x-42").unwrap() != anna);
-        // A bot shared with either of her Google emails is shared with her, once.
-        s.create_bot(&ben, "helper", "").unwrap();
-        let id = s.bot(&ben, "helper").unwrap().id;
-        for people in [vec!["anna@example.org"], vec!["anna@example.com"], vec!["anna@example.org", "anna@example.com"]] {
-            let people: Vec<String> = people.into_iter().map(str::to_string).collect();
-            s.set_access(&ben, "helper", Some(SignedIn::Listed), Some(&people), None).unwrap();
-            assert!(s.bot_open_to(&anna, &id).is_ok());
-            assert_eq!(s.shared_with(&anna).unwrap().len(), 1);
-        }
     }
 
     /// A database as it is before users have ids, with something in every table.
@@ -1190,25 +1163,38 @@ mod tests {
         drop(old);
 
         let s = Store::open(path).unwrap().with_vault(vault("ab"));
-        let me = s.signed_in(GOOGLE, "me@example.org").unwrap();
-        let anna = s.signed_in(GOOGLE, "anna@example.org").unwrap();
-        let ben = s.signed_in(GOOGLE, "ben@example.org").unwrap();
-        assert!(me != anna && anna != ben && me.len() == 36, "{me} {anna} {ben}");
-        let bot = &s.bots(&me).unwrap()[0];
+        // Until its owner signs in, everything works as it did.
+        let (me, anna, ben) = ("uuid-me", "uuid-anna", "uuid-ben");
+        assert_eq!(s.lines("me@example.org").unwrap()[0].bot.as_deref(), Some("helper"));
+        assert_eq!(s.key("me@example.org", "work").unwrap(), "sk-from-before-0123456789");
+        let sign_in = |id: &str, emails: &[&str]| s.signed_in(id, &emails.iter().map(|e| e.to_string()).collect::<Vec<_>>());
+        for _ in 0..2 {
+            sign_in(me, &["new@example.org", "me@example.org"]).unwrap();
+            sign_in(anna, &["anna@example.org"]).unwrap();
+        }
+        assert!(s.bots("me@example.org").unwrap().is_empty());
+        assert_eq!(s.bots("ben@example.org").unwrap()[0].id, "b-2");
+        let bot = &s.bots(me).unwrap()[0];
         assert_eq!((bot.id.as_str(), &bot.tools, &bot.access.people), ("b-1", &vec!["add".into()], &vec!["anna@example.org".into()]));
-        assert_eq!(s.bots(&ben).unwrap()[0].id, "b-2");
-        assert_eq!(s.lines(&me).unwrap()[0].bot.as_deref(), Some("helper"));
-        assert_eq!(s.activity(&me, None, 10).unwrap()[0].caller, "anna@example.org");
-        let shared = s.shared_with(&anna).unwrap();
-        assert_eq!((shared[0].id.as_str(), shared[0].owner.as_str()), ("b-1", "me@example.org"));
-        for (talker, text) in [(anna.as_str(), "from Anna"), ("whatsapp", "from WhatsApp")] {
-            let said = s.said(Conversation { owner: &me, bot: "helper", talker, name: "trip" }, 9).unwrap();
+        assert_eq!(s.lines(me).unwrap()[0].bot.as_deref(), Some("helper"));
+        assert_eq!(s.activity(me, None, 10).unwrap()[0].caller, "anna@example.org");
+        let shared = s.shared_with(anna, &["anna@example.org".into()]).unwrap();
+        assert_eq!((shared[0].id.as_str(), shared[0].owner.as_str()), ("b-1", "new@example.org"));
+        for (talker, text) in [(anna, "from Anna"), ("whatsapp", "from WhatsApp")] {
+            let said = s.said(Conversation { owner: me, bot: "helper", talker, name: "trip" }, 9).unwrap();
             assert_eq!(said, [Said { by_bot: false, text: text.into() }]);
         }
-        // The key was sealed for the email; it is sealed again for the id, once.
-        assert!(s.key(&me, "work").is_err());
-        assert_eq!((s.rotate().unwrap(), s.rotate().unwrap()), ((1, 0), (0, 0)));
-        assert_eq!(s.key(&me, "work").unwrap(), "sk-from-before-0123456789");
+        assert_eq!(s.key(me, "work").unwrap(), "sk-from-before-0123456789");
+        assert!(s.key("me@example.org", "work").is_err());
+
+        // Someone who gets the email later gets nothing of theirs.
+        sign_in("uuid-later", &["me@example.org"]).unwrap();
+        assert!(s.bots("uuid-later").unwrap().is_empty());
+        // A second email whose bot has the same name as one they have stays apart.
+        sign_in(me, &["new@example.org", "me@example.org", "ben@example.org"]).unwrap();
+        assert_eq!((s.bots(me).unwrap().len(), s.bots("ben@example.org").unwrap().len()), (1, 1));
+        sign_in(ben, &["ben@example.org"]).unwrap();
+        assert_eq!(s.bots(ben).unwrap()[0].id, "b-2");
         let broken: i64 = s.conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
         assert_eq!(broken, 0);
 

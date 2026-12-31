@@ -671,10 +671,7 @@ mod tests {
         }
 
         fn key(&self, owner: &str, name: &str) -> Result<String, String> {
-            {
-            let store = self.store.lock().unwrap();
-            store.key(&store.id_of(owner), name)
-        }
+            self.store.lock().unwrap().key(&Caller::id_for(owner), name)
         }
     }
 
@@ -778,11 +775,7 @@ mod tests {
     async fn a_reader_sees_keys_but_cannot_change_them() {
         let site = Site::start();
         let me = "alice@example.org";
-        {
-            let store = site.store.lock().unwrap();
-            store.add_user("alice", me);
-            store.put_key("alice", "anthropic", VALUE).unwrap();
-        }
+        site.store.lock().unwrap().put_key("alice-example-org", "anthropic", VALUE).unwrap();
         let reader = site.sign_in(me, "reader").await;
         let page = site.get("/", &reader).await.raw;
         assert!(page.contains("ends in wxyz") && !page.contains("action=\"/keys"), "{page}");

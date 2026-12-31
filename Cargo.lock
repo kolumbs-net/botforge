@@ -31,7 +31,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "auth"
 version = "0.1.0"
-source = "git+https://github.com/kolumbs-net/auth?rev=c80b7a2#c80b7a299498c734ea81eb45ef86031f0a7b4deb"
+source = "git+https://github.com/kolumbs-net/auth?rev=abf4f37#abf4f37c5a8419c06560e625d6873385ff36d72e"
 dependencies = [
  "base64 0.23.1",
  "ring",

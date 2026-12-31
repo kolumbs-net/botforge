@@ -6,7 +6,7 @@ license = "MIT"
 description = "botforge engine: bots and their Lua tools, built over MCP"
 
 [dependencies]
-auth = { git = "https://github.com/kolumbs-net/auth", rev = "c80b7a2", default-features = false, features = ["fetch"] }
+auth = { git = "https://github.com/kolumbs-net/auth", rev = "abf4f37", default-features = false, features = ["fetch"] }
 axum = { version = "0.8.9", features = ["ws"] }
 base64 = "0.23.1"
 chrono = "0.4.41"

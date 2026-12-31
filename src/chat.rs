@@ -246,7 +246,7 @@ mod tests {
         }
 
         fn owner(&self, op: &str, args: Value) -> Value {
-            let caller = Caller { email: "owner@example.org".into(), role: Role::Admin };
+            let caller = Caller::named("owner@example.org", Role::Admin);
             ops::call(op, args.as_object().unwrap(), &caller, &self.store).unwrap()
         }
 

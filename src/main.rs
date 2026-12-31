@@ -83,7 +83,7 @@ fn app(store: Arc<Mutex<Store>>, auth: Auth, meta: Meta) -> Router {
         .nest_service(
             "/mcp",
             tower::ServiceBuilder::new()
-                .layer(axum::middleware::from_fn_with_state(auth.clone(), access::require_caller))
+                .layer(axum::middleware::from_fn_with_state((auth.clone(), store.clone()), access::require_caller))
                 .service(mcp),
         )
         .with_state(auth)
@@ -138,11 +138,20 @@ pub(crate) mod tests {
         }
 
         fn token_full(&self, aud: &str, email: &str, role: &str) -> String {
+            self.sign_for(aud, &format!("id of {}", email.trim().to_lowercase()), email, json!([email]), role)
+        }
+
+        /// A token that says all this about its user.
+        pub fn sign(&self, sub: &str, email: &str, emails: Value, role: &str) -> String {
+            self.sign_for(&format!("{BASE}/mcp"), sub, email, emails, role)
+        }
+
+        fn sign_for(&self, aud: &str, sub: &str, email: &str, emails: Value, role: &str) -> String {
             let now = chrono::Utc::now().timestamp();
             let enc = |v: Value| URL_SAFE_NO_PAD.encode(v.to_string());
             let head = enc(json!({ "alg": "EdDSA", "typ": "at+jwt", "kid": KID }));
             let claims = enc(json!({
-                "iss": ISSUER, "sub": "u1", "aud": aud, "exp": now + 600, "iat": now,
+                "iss": ISSUER, "sub": sub, "emails": emails, "aud": aud, "exp": now + 600, "iat": now,
                 "email": email, "role": role, "client_id": "test-client"
             }));
             let signing = format!("{head}.{claims}");
@@ -190,7 +199,7 @@ pub(crate) mod tests {
         /// Store a key as the profile page does.
         fn save_key(&self, email: &str, name: &str, value: &str) -> Result<Value, String> {
             let args = json!({ "name": name, "value": value });
-            let caller = access::Caller { email: email.into(), role: access::Role::Admin };
+            let caller = access::Caller::named(email, access::Role::Admin);
             ops::call("set_key", args.as_object().unwrap(), &caller, &self.store)
         }
 

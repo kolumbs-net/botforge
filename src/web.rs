@@ -137,7 +137,7 @@ impl Web {
             .filter(|_| status == 200)
             .ok_or_else(|| format!("the sign-in server gave no token ({status} {})", reply["error"]))?;
         self.auth
-            .caller(Some(&format!("Bearer {token}")))?
+            .caller(Some(&format!("Bearer {token}")), &self.store)?
             .ok_or_else(|| "the token names no user".into())
     }
 
@@ -420,7 +420,7 @@ async fn change(web: Arc<Web>, headers: &HeaderMap, op: &'static str, args: Valu
 }
 
 async fn keys_page(web: Arc<Web>, caller: Caller, status: StatusCode, note: String) -> Response {
-    let owner = caller.email.clone();
+    let owner = caller.id.clone();
     match blocking(move || web.store().keys(&owner)).await {
         Ok(keys) => page(status, &keys_html(&caller, &keys, &note)),
         Err(e) => {
@@ -671,7 +671,7 @@ mod tests {
         }
 
         fn key(&self, owner: &str, name: &str) -> Result<String, String> {
-            self.store.lock().unwrap().key(owner, name)
+            self.store.lock().unwrap().key(&format!("id of {owner}"), name)
         }
     }
 
@@ -775,7 +775,7 @@ mod tests {
     async fn a_reader_sees_keys_but_cannot_change_them() {
         let site = Site::start();
         let me = "alice@example.org";
-        site.store.lock().unwrap().put_key(me, "anthropic", VALUE).unwrap();
+        site.store.lock().unwrap().put_key("id of alice@example.org", "anthropic", VALUE).unwrap();
         let reader = site.sign_in(me, "reader").await;
         let page = site.get("/", &reader).await.raw;
         assert!(page.contains("ends in wxyz") && !page.contains("action=\"/keys"), "{page}");

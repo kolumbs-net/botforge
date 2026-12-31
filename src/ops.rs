@@ -5,6 +5,7 @@
 //! Schema from the same structs, so what is advertised is what is parsed.
 
 use std::sync::Mutex;
+use std::time::Instant;
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -13,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::access::{Caller, Role};
 use crate::agent;
+use crate::data::Session;
 use crate::lua;
 use crate::provider::Provider;
 use crate::store::{Conversation, Said, SignedIn, Store, Tool};
@@ -79,6 +81,19 @@ pub struct DefineTool {
     /// math and utf8 libraries and print (its lines come back from test_tool). Not available:
     /// files, the operating system, the network, require or load. Each call has a fresh
     /// state, at most 16 MB of memory and 2 seconds.
+    ///
+    /// To keep things between calls, use the user's database, a SQLite database that the tools of
+    /// all their bots share: db.query(sql, ...) runs one statement and returns a list of records,
+    /// each a table by column name. Tools make their own tables, for example with CREATE TABLE IF NOT
+    /// EXISTS before using them. Pass every value as ?, as in
+    /// db.query("SELECT name, phone FROM contacts WHERE name LIKE ?", "%" .. params.name .. "%").
+    /// Never join params or any other text from outside into the SQL: whoever writes to the bot
+    /// could then read, change or delete everything in the database. Where ? cannot stand, as for a
+    /// column to sort by, choose between names written in the script.
+    /// A missing value is nil. RETURNING gives back what INSERT, UPDATE or DELETE changed. REFERENCES
+    /// is enforced. Each call is one transaction: if it ends in an error, it changes nothing. Not
+    /// possible: BEGIN and COMMIT, ATTACH, and most PRAGMAs. LIKE and lower() know only the letters
+    /// a-z without accents.
     pub source: String,
 }
 
@@ -146,6 +161,16 @@ pub struct AskBot {
     /// messages, as many as set with set_memory. Without one the message stands alone and is not remembered.
     #[serde(default)]
     pub conversation: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryDatabase {
+    /// One SQLite statement
+    pub sql: String,
+    /// The values for each ? in it, in order: text, numbers, true, false or null
+    #[serde(default)]
+    pub values: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -256,7 +281,7 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
             logged(store, caller, name, Some(&bot), || {
                 let stored = lock().tool(me, &bot, &tool)?;
                 // The lock is not held while the tool runs.
-                let outcome = run_tool(&stored, &arguments, caller)?;
+                let outcome = run_tool(store, me, &stored, &arguments, caller)?;
                 let detail = format!("tool {tool}({arguments}) → {}", outcome.result);
                 Ok((serde_json::to_value(outcome).map_err(|e| e.to_string())?, detail))
             })
@@ -284,6 +309,16 @@ pub fn call(name: &str, args: &Map<String, Value>, caller: &Caller, store: &Mute
                 }
                 lock().set_memory(me, &bot, a.messages)?;
                 Ok((json!({ "updated": bot, "remembers": a.messages }), format!("{} messages", a.messages)))
+            })
+        }
+        "query_database" => {
+            let a: QueryDatabase = parse(args)?;
+            logged(store, caller, name, None, || {
+                let database = lock().database(me)?;
+                let session = database.session(Instant::now() + lua::TIME_LIMIT)?;
+                let records = session.query(&a.sql, &a.values)?;
+                session.commit()?;
+                Ok((json!({ "records": records }), a.sql.clone()))
             })
         }
         "set_access" => {
@@ -469,7 +504,7 @@ fn ask_knowing(
         |body| send(provider, &key, body),
         |tool, arguments| {
             let stored = lock().tool(owner, bot, tool)?;
-            run_tool(&stored, arguments, caller).map(|o| o.result)
+            run_tool(store, owner, &stored, arguments, caller).map(|o| o.result)
         },
     )?;
     // Providers refuse an empty message, so an empty answer is not kept.
@@ -507,12 +542,26 @@ fn emails(people: Vec<String>) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// Run a stored tool in the sandbox, after checking the arguments.
-fn run_tool(tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
+/// Run a stored tool of `owner` in the sandbox, after checking the arguments.
+/// Everything it changes in the owner's database is kept together when it
+/// succeeds, and nothing when it fails. The store is not locked while it runs.
+fn run_tool(store: &Mutex<Store>, owner: &str, tool: &Tool, arguments: &Value, caller: &Caller) -> Result<lua::Outcome, String> {
     check_arguments(&tool.params, arguments)?;
     let ctx = json!({ "bot": tool.bot, "tool": tool.name, "caller": caller.email });
     let source = tool.source.as_deref().unwrap_or_default();
-    lua::run(source, &ctx, arguments).map_err(|e| format!("tool {} failed: {e}", tool.name))
+    let failed = |e| format!("tool {} failed: {e}", tool.name);
+    let database = store.lock().unwrap_or_else(|e| e.into_inner()).database(owner);
+    let deadline = Instant::now() + lua::TIME_LIMIT;
+    let mut session = None;
+    let mut query = |sql: &str, values: &[Value]| {
+        if session.is_none() {
+            session = Some(database.as_ref().map_err(Clone::clone)?.session(deadline)?);
+        }
+        session.as_ref().map_or(Ok(Value::Null), |s| s.query(sql, values))
+    };
+    let outcome = lua::run(source, &ctx, arguments, Some(&mut query)).map_err(failed)?;
+    session.map_or(Ok(()), Session::commit).map_err(failed)?;
+    Ok(outcome)
 }
 
 /// Shaped like a model id of any provider, e.g. `claude-haiku-5-5` or
@@ -637,7 +686,7 @@ mod tests {
     use crate::access::Role;
     use std::sync::Arc;
     use std::thread;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const ADD: &str = "function handler(ctx, params) return params.a + params.b end";
 
@@ -1082,5 +1131,67 @@ mod tests {
         set(200).unwrap();
         assert_eq!(seen("f").len(), 11);
         assert!(set(201).is_err());
+    }
+
+    /// `calculator` with a tool that saves a contact, and fails after that if told to.
+    fn with_contacts() -> Mutex<Store> {
+        let s = calculator();
+        define(&s, json!({ "name": "save", "source": "function handler(ctx, p)
+            db.query('CREATE TABLE IF NOT EXISTS contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, phone TEXT)')
+            db.query('INSERT INTO contacts (name, phone) VALUES (?, ?)', p.name, p.phone)
+            if p.fail then error('boom') end
+            return db.query('SELECT count(*) AS n FROM contacts')[1].n
+        end" }))
+        .unwrap();
+        s
+    }
+
+    fn save(s: &Mutex<Store>, arguments: Value) -> Result<Value, String> {
+        go(s, "test_tool", json!({ "bot": "calculator", "name": "save", "arguments": arguments })).map(|v| v["result"].clone())
+    }
+
+    #[test]
+    fn tools_and_the_owner_work_with_the_same_records() {
+        let s = with_contacts();
+        assert_eq!(save(&s, json!({ "name": "Anna", "phone": "+1" })), Ok(json!(1)));
+        assert!(save(&s, json!({ "name": "Ben", "fail": true })).is_err());
+        assert!(save(&s, json!({ "phone": "+3" })).unwrap_err().contains("contacts.name"));
+        let query = |sql: &str| go(&s, "query_database", json!({ "sql": sql, "values": ["Anna"] })).unwrap()["records"].clone();
+        assert_eq!(query("SELECT id, name, phone FROM contacts WHERE name >= ?"), json!([{ "id": 1, "name": "Anna", "phone": "+1" }]));
+        // The tables are the user's, not the bot's.
+        go(&s, "delete_bot", json!({ "bot": "calculator" })).unwrap();
+        assert_eq!(query("DELETE FROM contacts WHERE name = ? RETURNING phone"), json!([{ "phone": "+1" }]));
+    }
+
+    #[test]
+    fn sql_in_a_value_stays_a_value() {
+        let s = with_contacts();
+        let evil = "x', ''); DROP TABLE contacts; --";
+        assert_eq!(save(&s, json!({ "name": evil })), Ok(json!(1)));
+        let saved = go(&s, "query_database", json!({ "sql": "SELECT name FROM contacts WHERE name = ?", "values": [evil] })).unwrap();
+        assert_eq!(saved["records"], json!([{ "name": evil }]));
+    }
+
+    #[test]
+    fn users_never_reach_each_others_tables() {
+        let s = with_contacts();
+        save(&s, json!({ "name": "Anna" })).unwrap();
+        let other = user("other@example.org", Role::Admin);
+        let args = |v: Value| v.as_object().unwrap().clone();
+        let sql = args(json!({ "sql": "SELECT name FROM contacts" }));
+        assert!(call("query_database", &sql, &other, &s).unwrap_err().contains("no such table"));
+    }
+
+    #[test]
+    fn tools_that_run_at_the_same_time_lose_nothing() {
+        let s = Arc::new(with_contacts());
+        let calls: Vec<_> = (0..8)
+            .map(|i| {
+                let s = s.clone();
+                thread::spawn(move || save(&s, json!({ "name": format!("p{i}") })).unwrap())
+            })
+            .collect();
+        calls.into_iter().for_each(|c| drop(c.join().unwrap()));
+        assert_eq!(save(&s, json!({ "name": "last" })), Ok(json!(9)));
     }
 }

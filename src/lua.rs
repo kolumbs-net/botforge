@@ -1,7 +1,9 @@
 //! The tool sandbox. Every run gets a fresh Lua state that holds only the safe
 //! parts of the standard library (table, string, math, utf8) and the functions
 //! botforge grants: no files, no operating system, no network, no loading of
-//! other code. Memory and running time are capped.
+//! other code. Memory and running time are capped. The one way out is
+//! `db.query`: botforge runs the statement and sends the records back, so the
+//! sandbox itself never opens the database.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -34,7 +36,7 @@ struct Sandbox {
 }
 
 impl Sandbox {
-    fn new(time_limit: Duration) -> Result<Self, String> {
+    fn new(time_limit: Duration, line: Line) -> Result<Self, String> {
         let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
         let lua = Lua::new_with(libs, LuaOptions::default()).map_err(describe)?;
         lua.set_memory_limit(MEMORY_LIMIT).map_err(describe)?;
@@ -62,6 +64,15 @@ impl Sandbox {
             })
             .map_err(describe)?;
         globals.set("print", print).map_err(describe)?;
+
+        let query = lua
+            .create_function(move |lua, (sql, params): (String, mlua::Variadic<LuaValue>)| {
+                let params = params.iter().map(plain).collect::<Result<Vec<_>, _>>().map_err(mlua::Error::runtime)?;
+                let records = line.query(&sql, &params).map_err(mlua::Error::runtime)?;
+                to_lua(lua, &records).map_err(mlua::Error::runtime)
+            })
+            .map_err(describe)?;
+        lua.create_table().and_then(|db| db.set("query", query).and_then(|()| globals.set("db", db))).map_err(describe)?;
 
         let deadline = Instant::now() + time_limit;
         lua.set_hook(HookTriggers::default().every_nth_instruction(1000), move |_, _| {
@@ -94,18 +105,19 @@ impl Sandbox {
 
 /// Check that `source` loads and defines `handler`, without calling it.
 pub fn check(source: &str) -> Result<(), String> {
-    isolated(TIME_LIMIT, || Sandbox::new(TIME_LIMIT)?.load(source).map(|_| json!(null))).map(|_| ())
+    isolated(TIME_LIMIT, None, |line| Sandbox::new(TIME_LIMIT, line)?.load(source).map(|_| json!(null))).map(|_| ())
 }
 
-/// Call the tool's `handler(ctx, params)` and return what it gave back.
-pub fn run(source: &str, ctx: &Value, params: &Value) -> Result<Outcome, String> {
-    run_with_limit(source, ctx, params, TIME_LIMIT)
+/// Call the tool's `handler(ctx, params)` and return what it gave back. `db`
+/// answers its queries; without one they are refused.
+pub fn run(source: &str, ctx: &Value, params: &Value, db: Option<Query>) -> Result<Outcome, String> {
+    run_with_limit(source, ctx, params, db, TIME_LIMIT)
 }
 
-fn run_with_limit(source: &str, ctx: &Value, params: &Value, limit: Duration) -> Result<Outcome, String> {
+fn run_with_limit(source: &str, ctx: &Value, params: &Value, db: Option<Query>, limit: Duration) -> Result<Outcome, String> {
     let started = Instant::now();
-    let v = isolated(limit, || {
-        let sandbox = Sandbox::new(limit)?;
+    let v = isolated(limit, db, |line| {
+        let sandbox = Sandbox::new(limit, line)?;
         let handler = sandbox.load(source)?;
         let ctx = to_lua(&sandbox.lua, ctx)?;
         let params = to_lua(&sandbox.lua, params)?;
@@ -134,56 +146,99 @@ fn run_with_limit(source: &str, ctx: &Value, params: &Value, limit: Duration) ->
 /// with `pcall`, and long-running C functions such as pattern matching.
 const KILL_GRACE: Duration = Duration::from_secs(1);
 
+/// What a running tool asks of botforge: a statement and its values, answered
+/// with the records.
+pub type Query<'a> = &'a mut dyn FnMut(&str, &[Value]) -> Result<Value, String>;
+
+/// The child's two pipes to botforge. Each message is one line of JSON: the
+/// child sends any number of queries, each answered before it goes on, and
+/// then what it produced.
+#[derive(Clone, Copy)]
+struct Line {
+    from_parent: libc::c_int,
+    to_parent: libc::c_int,
+}
+
+impl Line {
+    fn send(self, message: &Value) -> bool {
+        write_all(self.to_parent, format!("{message}\n").as_bytes())
+    }
+
+    fn query(self, sql: &str, params: &[Value]) -> Result<Value, String> {
+        let lost = || "botforge did not answer".to_string();
+        if !self.send(&json!({ "query": sql, "params": params })) {
+            return Err(lost());
+        }
+        let mut answer = Vec::new();
+        while answer.last() != Some(&b'\n') {
+            match read_some(self.from_parent) {
+                Some(bytes) if !bytes.is_empty() => answer.extend(bytes),
+                _ => return Err(lost()),
+            }
+        }
+        outcome(serde_json::from_slice(&answer).map_err(|_| lost())?)
+    }
+}
+
+fn message(outcome: Result<Value, String>) -> Value {
+    match outcome {
+        Ok(v) => json!({ "ok": v }),
+        Err(e) => json!({ "err": e }),
+    }
+}
+
+fn outcome(mut message: Value) -> Result<Value, String> {
+    match message["err"].as_str() {
+        Some(e) => Err(e.to_string()),
+        None => Ok(message["ok"].take()),
+    }
+}
+
 /// Run `f` in a forked child process and return what it produced. The child is
 /// killed once `limit` plus [`KILL_GRACE`] has passed, and the kernel stops it
-/// on CPU time as well, so no tool can outlive its limit.
-fn isolated(limit: Duration, f: impl FnOnce() -> Result<Value, String>) -> Result<Value, String> {
-    let mut fds = [0; 2];
-    // SAFETY: plain POSIX calls. The child only runs the Lua sandbox, writes its
-    // answer to the pipe and leaves with `_exit`, touching no state shared
-    // with the parent's other threads.
+/// on CPU time as well, so no tool can outlive its limit. The child holds no
+/// file: its queries are answered here, by `db`.
+fn isolated(limit: Duration, mut db: Option<Query>, f: impl FnOnce(Line) -> Result<Value, String>) -> Result<Value, String> {
+    let (mut up, mut down) = ([0; 2], [0; 2]);
+    // SAFETY: plain POSIX calls. The child only runs the Lua sandbox, talks over
+    // its pipes and leaves with `_exit`, touching no state shared with the
+    // parent's other threads.
     unsafe {
-        if libc::pipe(fds.as_mut_ptr()) != 0 {
+        if libc::pipe(up.as_mut_ptr()) != 0 {
             return Err("cannot start the sandbox".into());
         }
-        let (read_fd, write_fd) = (fds[0], fds[1]);
+        if libc::pipe(down.as_mut_ptr()) != 0 {
+            close_all(&up);
+            return Err("cannot start the sandbox".into());
+        }
         let pid = libc::fork();
         if pid < 0 {
-            libc::close(read_fd);
-            libc::close(write_fd);
+            close_all(&up);
+            close_all(&down);
             return Err("cannot start the sandbox".into());
         }
         if pid == 0 {
-            close_inherited(write_fd);
+            let line = Line { from_parent: down[0], to_parent: up[1] };
+            close_inherited([line.from_parent, line.to_parent]);
             let cpu = limit.as_secs() + KILL_GRACE.as_secs() + 1;
             let rl = libc::rlimit { rlim_cur: cpu as libc::rlim_t, rlim_max: (cpu + 1) as libc::rlim_t };
             libc::setrlimit(libc::RLIMIT_CPU, &rl);
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(line)))
                 .unwrap_or_else(|_| Err("the sandbox crashed".into()));
-            let text = match answer {
-                Ok(v) => json!({ "ok": v }),
-                Err(e) => json!({ "err": e }),
-            }
-            .to_string();
-            let mut rest = text.as_bytes();
-            while !rest.is_empty() {
-                let n = libc::write(write_fd, rest.as_ptr().cast(), rest.len());
-                if n <= 0 {
-                    break;
-                }
-                rest = &rest[n as usize..];
-            }
+            line.send(&message(answer));
             libc::_exit(0);
         }
-        libc::close(write_fd);
-        let collected = collect(read_fd, Instant::now() + limit + KILL_GRACE);
-        libc::close(read_fd);
-        if collected.is_none() {
+        libc::close(up[1]);
+        libc::close(down[0]);
+        let answer = converse(up[0], down[1], Instant::now() + limit + KILL_GRACE, &mut db);
+        libc::close(up[0]);
+        libc::close(down[1]);
+        if answer.is_none() {
             libc::kill(pid, libc::SIGKILL);
         }
         let mut status = 0;
         libc::waitpid(pid, &mut status, 0);
-        let Some(bytes) = collected else {
+        let Some(answer) = answer else {
             return Err("time limit reached".into());
         };
         if libc::WIFSIGNALED(status) {
@@ -192,63 +247,108 @@ fn isolated(limit: Duration, f: impl FnOnce() -> Result<Value, String>) -> Resul
                 sig => format!("the sandbox crashed (signal {sig})"),
             });
         }
-        let answer: Value = serde_json::from_slice(&bytes).map_err(|_| "the sandbox crashed".to_string())?;
-        match (answer.get("ok"), answer.get("err").and_then(Value::as_str)) {
-            (Some(v), _) => Ok(v.clone()),
-            (None, Some(e)) => Err(e.to_string()),
-            _ => Err("the sandbox crashed".into()),
-        }
+        if answer.is_null() { Err("the sandbox crashed".into()) } else { outcome(answer) }
+    }
+}
+
+fn close_all(fds: &[libc::c_int]) {
+    for fd in fds {
+        // SAFETY: the caller owns these descriptors and is done with them.
+        unsafe { libc::close(*fd) };
     }
 }
 
 /// In the child: close every descriptor inherited from the server (client
-/// connections, the listener, the database) except stdio and `keep`, so a
+/// connections, the listener, the databases) except stdio and `keep`, so a
 /// running tool holds nothing of the parent's open.
 ///
 /// # Safety
 /// Call only in a freshly forked child.
-unsafe fn close_inherited(keep: libc::c_int) {
-    let close_range = |from: libc::c_uint, to: libc::c_uint| unsafe {
-        libc::syscall(libc::SYS_close_range, from, to, 0) == 0
+unsafe fn close_inherited(mut keep: [libc::c_int; 2]) {
+    keep.sort_unstable();
+    let close_range = |from: libc::c_int, to: libc::c_uint| {
+        from as libc::c_uint > to || unsafe { libc::syscall(libc::SYS_close_range, from, to, 0) == 0 }
     };
-    let keep_u = keep as libc::c_uint;
-    let done = (keep_u <= 3 || close_range(3, keep_u - 1)) && close_range(keep_u + 1, libc::c_uint::MAX);
+    let [low, high] = keep;
+    let done = close_range(3, (low - 1) as libc::c_uint)
+        && close_range(low + 1, (high - 1) as libc::c_uint)
+        && close_range(high + 1, libc::c_uint::MAX);
     if !done {
         for fd in 3..4096 {
-            if fd != keep {
+            if !keep.contains(&fd) {
                 unsafe { libc::close(fd) };
             }
         }
     }
 }
 
-/// Everything the child writes until it closes the pipe, or `None` if the
-/// deadline comes first.
-fn collect(fd: libc::c_int, deadline: Instant) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
+/// Answer the child's queries until it sends what it produced. `Null` if it
+/// ends without that, `None` if the deadline comes first.
+fn converse(from_child: libc::c_int, to_child: libc::c_int, deadline: Instant, db: &mut Option<Query>) -> Option<Value> {
+    let mut received = Vec::new();
     loop {
         let left = deadline.checked_duration_since(Instant::now())?;
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: `pfd` and `buf` outlive the calls.
+        let mut pfd = libc::pollfd { fd: from_child, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` outlives the call.
         let ready = unsafe { libc::poll(&mut pfd, 1, left.as_millis().clamp(1, i32::MAX as u128) as i32) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Some(out);
+        if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return Some(Value::Null);
         }
-        if ready == 0 {
+        if ready <= 0 {
             continue;
         }
+        let bytes = read_some(from_child).unwrap_or_default();
+        if bytes.is_empty() {
+            return Some(Value::Null);
+        }
+        received.extend(bytes);
+        // The child waits for each answer, so there is never more than one line.
+        if received.last() != Some(&b'\n') {
+            continue;
+        }
+        let Ok(said) = serde_json::from_slice::<Value>(&received) else {
+            return Some(Value::Null);
+        };
+        received.clear();
+        let Some(sql) = said["query"].as_str() else {
+            return Some(said);
+        };
+        let answer = match db {
+            Some(db) => db(sql, said["params"].as_array().map_or(&[], Vec::as_slice)),
+            None => Err("the database can be used only inside handler".into()),
+        };
+        // If the child is gone, the next read tells.
+        write_all(to_child, format!("{}\n", message(answer)).as_bytes());
+    }
+}
+
+/// Empty at the end of the pipe, `None` on an error.
+fn read_some(fd: libc::c_int) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        // SAFETY: `buf` outlives the call.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        match n {
-            0 => return Some(out),
-            n if n > 0 => out.extend_from_slice(&buf[..n as usize]),
-            _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
-            _ => return Some(out),
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Some(buf);
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return None;
         }
     }
+}
+
+fn write_all(fd: libc::c_int, mut rest: &[u8]) -> bool {
+    while !rest.is_empty() {
+        // SAFETY: `rest` outlives the call.
+        let n = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
+        if n > 0 {
+            rest = &rest[n as usize..];
+        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+    true
 }
 
 fn to_lua(lua: &Lua, v: &Value) -> Result<LuaValue, String> {
@@ -256,6 +356,18 @@ fn to_lua(lua: &Lua, v: &Value) -> Result<LuaValue, String> {
         .serialize_none_to_null(false)
         .serialize_unit_to_null(false);
     lua.to_value_with(v, options).map_err(describe)
+}
+
+/// A value for a query.
+fn plain(v: &LuaValue) -> Result<Value, String> {
+    match v {
+        LuaValue::Nil => Ok(Value::Null),
+        LuaValue::Boolean(b) => Ok(json!(b)),
+        LuaValue::Integer(i) => Ok(json!(i)),
+        LuaValue::Number(n) => Ok(json!(n)),
+        LuaValue::String(s) => Ok(json!(s.to_string_lossy())),
+        other => Err(format!("a value for ? cannot be a {}", other.type_name())),
+    }
 }
 
 fn show(v: &LuaValue) -> String {
@@ -295,7 +407,7 @@ mod tests {
     }
 
     fn run_src(body: &str) -> Result<Outcome, String> {
-        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}))
+        run(&format!("function handler(ctx, params)\n{body}\nend"), &ctx(), &json!({}), None)
     }
 
     /// Runs `source` on its own thread and gives up after `wait`: a sandbox
@@ -304,7 +416,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let source = source.to_string();
         thread::spawn(move || {
-            let _ = tx.send(run(&source, &ctx(), &json!({})));
+            let _ = tx.send(run(&source, &ctx(), &json!({}), None));
         });
         rx.recv_timeout(wait).ok()
     }
@@ -312,7 +424,7 @@ mod tests {
     #[test]
     fn add_returns_the_sum() {
         let src = "function handler(ctx, params) return params.a + params.b end";
-        let out = run(src, &ctx(), &json!({ "a": 2, "b": 2 })).unwrap();
+        let out = run(src, &ctx(), &json!({ "a": 2, "b": 2 }), None).unwrap();
         assert_eq!(out.result, json!(4));
     }
 
@@ -355,7 +467,7 @@ mod tests {
     #[test]
     fn endless_loop_stops_at_the_time_limit() {
         let started = Instant::now();
-        let err = run_with_limit("function handler() while true do end end", &ctx(), &json!({}), Duration::from_millis(300))
+        let err = run_with_limit("function handler() while true do end end", &ctx(), &json!({}), None, Duration::from_millis(300))
             .unwrap_err();
         assert!(err.contains("time limit"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -426,5 +538,30 @@ mod tests {
     fn non_json_results_are_errors() {
         let err = run_src("return function() end").unwrap_err();
         assert!(err.contains("not JSON"), "{err}");
+    }
+
+    #[test]
+    fn queries_are_answered_from_outside() {
+        let mut asked = Vec::new();
+        let mut db = |sql: &str, params: &[Value]| {
+            asked.push((sql.to_string(), json!(params)));
+            if sql == "bad" { Err("no such table".into()) } else { Ok(json!([{ "name": "Anna\nB", "note": null }])) }
+        };
+        let src = "function handler()
+            local rows = db.query('one', 'a', 2, nil, true)
+            local ok, err = pcall(db.query, 'bad')
+            return { n = #rows, name = rows[1].name, note = rows[1].note == nil, ok = ok, err = tostring(err) }
+        end";
+        let out = run(src, &ctx(), &json!({}), Some(&mut db)).unwrap().result;
+        assert_eq!((&out["n"], &out["name"], &out["note"], &out["ok"]), (&json!(1), &json!("Anna\nB"), &json!(true), &json!(false)));
+        assert!(out["err"].as_str().unwrap().contains("no such table"), "{out}");
+        assert_eq!(asked, [("one".into(), json!(["a", 2, null, true])), ("bad".into(), json!([]))]);
+    }
+
+    #[test]
+    fn queries_belong_in_the_handler() {
+        let src = "db.query('SELECT 1') function handler() end";
+        assert!(check(src).unwrap_err().contains("only inside handler"));
+        assert!(run_src("return db.query('SELECT ?', {})").unwrap_err().contains("cannot be a table"));
     }
 }

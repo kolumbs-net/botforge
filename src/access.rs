@@ -35,7 +35,11 @@ pub struct Caller {
 impl Caller {
     /// Someone for a test that does not sign in.
     pub fn named(email: &str, role: Role) -> Self {
-        Self { id: format!("id of {email}"), email: email.into(), emails: vec![email.into()], role }
+        Self { id: Self::id_for(email), email: email.into(), emails: vec![email.into()], role }
+    }
+
+    pub fn id_for(email: &str) -> String {
+        email.trim().to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "-")
     }
 }
 

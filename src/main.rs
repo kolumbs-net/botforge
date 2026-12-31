@@ -3,6 +3,7 @@
 mod access;
 mod agent;
 mod chat;
+mod data;
 mod keys;
 mod lua;
 mod mcp;
@@ -138,7 +139,7 @@ pub(crate) mod tests {
         }
 
         fn token_full(&self, aud: &str, email: &str, role: &str) -> String {
-            self.sign_for(aud, &format!("id of {}", email.trim().to_lowercase()), email, json!([email]), role)
+            self.sign_for(aud, &access::Caller::id_for(email), email, json!([email]), role)
         }
 
         /// A token that says all this about its user.
@@ -335,7 +336,7 @@ pub(crate) mod tests {
             n
         };
         assert_eq!(names(&reader).await, vec!["activity", "ask_bot", "get_tool", "list_bots", "list_keys", "list_tools", "list_whatsapp"]);
-        assert_eq!(names(&admin).await.len(), 21);
+        assert_eq!(names(&admin).await.len(), 22);
 
         for (tool, args) in [
             ("test_tool", json!({ "bot": "calculator", "name": "add" })),

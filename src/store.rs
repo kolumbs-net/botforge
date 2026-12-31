@@ -6,10 +6,12 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::data::Database;
 use crate::keys::Vault;
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS bots (
@@ -269,6 +271,17 @@ pub struct KeyInfo {
 pub struct Store {
     conn: Connection,
     vault: Option<Vault>,
+    /// Holds a folder for each user, named by their id.
+    folders: PathBuf,
+}
+
+/// Databases that belong to a store in memory are as temporary as it is.
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.conn.path().is_none_or(str::is_empty) {
+            let _ = std::fs::remove_dir_all(&self.folders);
+        }
+    }
 }
 
 fn now() -> String {
@@ -340,7 +353,23 @@ impl Store {
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
         migrate(&conn)?;
-        Ok(Self { conn, vault: None })
+        let folders = if path == ":memory:" {
+            let id: String = conn.query_row("SELECT lower(hex(randomblob(8)))", [], |r| r.get(0)).map_err(db_err)?;
+            std::env::temp_dir().join(format!("botforge-{id}"))
+        } else {
+            PathBuf::from(path).with_file_name("users")
+        };
+        Ok(Self { conn, vault: None, folders })
+    }
+
+    /// The database of a user, in the folder that is theirs.
+    pub fn database(&self, owner: &str) -> Result<Database, String> {
+        // Their id names the folder. An email, from before users had ids, does
+        // not: what is kept there would stay behind when they sign in.
+        if owner.is_empty() || !owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err("the bot's owner has to sign in to botforge once before its tools can use the database".into());
+        }
+        Ok(Database::at(self.folders.join(owner).join("data.db")))
     }
 
     /// The master key that seals API keys; without one, keys cannot be stored.
@@ -1093,6 +1122,33 @@ mod tests {
         assert_eq!((bot.instructions.as_str(), &bot.id), ("Does sums.", &id));
         assert_eq!((bot.provider.as_str(), bot.model.as_str(), bot.key.as_str()), ("openai", "test-model", "work"));
         drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_users_database_is_in_their_folder() {
+        let dir = std::env::temp_dir().join(format!("botforge-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bots.db");
+        let me = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let query = |sql: &str| {
+            let s = Store::open(path.to_str().unwrap()).unwrap();
+            let session = s.database(me).unwrap().session(std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+            let found = session.query(sql, &[]).unwrap();
+            session.commit().unwrap();
+            found
+        };
+        query("CREATE TABLE notes AS SELECT 'kept' AS text");
+        // After a restart it is still there.
+        assert_eq!(query("SELECT text FROM notes"), serde_json::json!([{ "text": "kept" }]));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let users = dir.join("users");
+        assert_eq!((mode(&users), mode(&users.join(me)), mode(&users.join(me).join("data.db"))), (0o700, 0o700, 0o600));
+        let s = Store::open(path.to_str().unwrap()).unwrap();
+        for not_an_id in ["", "..", "a/b", "me@example.org"] {
+            assert!(s.database(not_an_id).is_err(), "{not_an_id}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

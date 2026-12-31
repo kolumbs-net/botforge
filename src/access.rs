@@ -190,8 +190,8 @@ mod tests {
         };
         store.lock().unwrap().create_bot("anna@example.org", "helper", "").unwrap();
         // The bot she made while things belonged to emails is hers.
-        let anna = caller("uuid-1", json!(["New@example.org", "anna@example.org"])).unwrap().unwrap();
-        assert_eq!((anna.id.as_str(), anna.email.as_str()), ("uuid-1", "new@example.org"));
+        let anna = caller("uuid-1", json!(["Anna@example.org", "new@example.org"])).unwrap().unwrap();
+        assert_eq!((anna.id.as_str(), anna.email.as_str()), ("uuid-1", "anna@example.org"));
         assert_eq!(store.lock().unwrap().bots(&anna.id).unwrap().len(), 1);
         let later = caller("uuid-2", json!(["anna@example.org"])).unwrap().unwrap();
         assert!(store.lock().unwrap().bots(&later.id).unwrap().is_empty());

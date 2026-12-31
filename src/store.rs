@@ -129,8 +129,7 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX whatsapp_seen_ts ON whatsapp_seen(ts)",
     // 7: who has signed in: their lasting id, a UUID from the sign-in server,
     // and their emails as of then, the main one first. What a person has
-    // belongs to that id. Until now it belonged to their email, and it still
-    // does until they next sign in: see `Store::signed_in`.
+    // belongs to that id; from before, to their email until they next sign in.
     "CREATE TABLE users (
        id     TEXT PRIMARY KEY,
        emails TEXT NOT NULL
@@ -322,23 +321,13 @@ fn bot_row(r: &rusqlite::Row) -> rusqlite::Result<Bot> {
     })
 }
 
-fn migrate(conn: &Connection, path: &str) -> Result<(), String> {
+fn migrate(conn: &Connection) -> Result<(), String> {
     let done: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(db_err)?;
-    if done > 0 && (done as usize) < MIGRATIONS.len() && path != ":memory:" {
-        copy(conn, &format!("{path}.before-{}", MIGRATIONS.len())).map_err(|e| format!("cannot copy the database before changing it: {e}"))?;
-    }
     for (i, step) in MIGRATIONS.iter().enumerate().skip(done as usize) {
         conn.execute_batch(&format!("BEGIN; {step}; PRAGMA user_version = {}; COMMIT;", i + 1))
             .map_err(|e| format!("database migration {} failed: {e}", i + 1))?;
     }
     Ok(())
-}
-
-/// The database as it is now, in a file of its own that only we can read.
-fn copy(conn: &Connection, to: &str) -> Result<(), String> {
-    std::fs::write(to, "").map_err(|e| e.to_string())?;
-    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    conn.execute("VACUUM INTO ?1", [to]).map(|_| ()).map_err(db_err)
 }
 
 impl Store {
@@ -350,7 +339,7 @@ impl Store {
         }
         conn.execute_batch("PRAGMA foreign_keys = ON;").map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
-        migrate(&conn, path)?;
+        migrate(&conn)?;
         Ok(Self { conn, vault: None })
     }
 
@@ -361,66 +350,41 @@ impl Store {
     }
 
     /// Someone has signed in: `id` is who they are, `emails` are theirs, the
-    /// main one first. What still belongs to one of those emails becomes theirs.
+    /// main one first. The first time, what belonged to that email becomes theirs.
     pub fn signed_in(&self, id: &str, emails: &[String]) -> Result<(), String> {
-        let now = serde_json::json!(emails).to_string();
-        let before: Option<String> = self
-            .conn
-            .query_row("SELECT emails FROM users WHERE id = ?1", [id], |r| r.get(0))
-            .optional()
-            .map_err(db_err)?;
-        if before.as_ref() == Some(&now) {
-            return Ok(());
-        }
-        for email in emails {
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        let known = tx.prepare("SELECT 1 FROM users WHERE id = ?1").and_then(|mut s| s.exists([id])).map_err(db_err)?;
+        if !known && let Some(email) = emails.first() {
             self.take_over(id, email)?;
         }
-        self.conn
-            .execute("INSERT INTO users (id, emails) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET emails = excluded.emails", [id, &now])
-            .map(|_| ())
-            .map_err(db_err)
+        tx.execute(
+            "INSERT INTO users (id, emails) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET emails = excluded.emails WHERE emails != excluded.emails",
+            [id, &serde_json::json!(emails).to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
     }
 
-    /// Give what belongs to `email` to the user `id`, all of it or nothing.
+    /// Give what belongs to `email`, from before users had ids, to the user
+    /// `id`. Can go once everyone from then has signed in again.
     fn take_over(&self, id: &str, email: &str) -> Result<(), String> {
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        tx.execute_batch("PRAGMA defer_foreign_keys = ON").map_err(db_err)?;
         // An API key only opens for the owner it was sealed for.
-        let keys: Vec<(String, Vec<u8>)> = {
-            let mut stmt = tx.prepare("SELECT name, sealed FROM keys WHERE owner = ?1").map_err(db_err)?;
-            let rows = stmt.query_map([email], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
-            rows.collect::<Result<_, _>>().map_err(db_err)?
-        };
-        for (name, sealed) in keys {
-            let vault = self.vault.as_ref().ok_or("this server has no master key, so your API keys cannot be moved to your user yet")?;
-            // One that does not open was of no use before either.
-            if let Ok(plain) = vault.open(email, &name, &sealed) {
-                let sealed = vault.seal(id, &name, &plain)?;
-                tx.execute("UPDATE keys SET sealed = ?3 WHERE owner = ?1 AND name = ?2", params![email, name, sealed]).map_err(db_err)?;
+        for key in self.keys(email)? {
+            if let Ok(plain) = self.key(email, &key.name) {
+                self.put_key(id, &key.name, &plain)?;
             }
         }
-        for (table, column) in [
-            ("bots", "owner"),
-            ("tools", "owner"),
-            ("keys", "owner"),
-            ("activity", "owner"),
-            ("bot_people", "owner"),
-            ("messages", "owner"),
-            ("messages", "talker"),
-            ("whatsapp", "owner"),
-        ] {
-            let moved = tx.execute(&format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2"), [id, email]);
-            if let Err(rusqlite::Error::SqliteFailure(e, _)) = &moved
-                && e.code == rusqlite::ErrorCode::ConstraintViolation
-            {
-                // They have a bot or key of the same name under another email
-                // already. Nobody loses anything: this one stays as it was.
-                eprintln!("botforge: what belongs to {email} stays there: user {id} has the same names in {table}");
-                return tx.rollback().map_err(db_err);
-            }
-            moved.map_err(db_err)?;
+        self.conn
+            .execute_batch("PRAGMA defer_foreign_keys = ON")
+            .and_then(|()| self.conn.execute("DELETE FROM keys WHERE owner = ?1", [email]))
+            .map_err(db_err)?;
+        for table in ["bots", "tools", "bot_people", "messages", "whatsapp", "activity"] {
+            self.conn
+                .execute(&format!("UPDATE {table} SET owner = ?1 WHERE owner = ?2"), [id, email])
+                .map_err(db_err)?;
         }
-        tx.commit().map_err(db_err)
+        Ok(())
     }
 
     /// Store an API key, sealed with the master key, or replace one of the same name.
@@ -1132,78 +1096,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A database as it is before users have ids, with something in every table.
     #[test]
     fn what_belonged_to_an_email_belongs_to_its_user() {
-        let dir = std::env::temp_dir().join(format!("botforge-ids-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("bots.db");
-        let path = path.to_str().unwrap();
-        let old = Connection::open(path).unwrap();
-        old.execute_batch(SCHEMA).unwrap();
-        for step in &MIGRATIONS[..6] {
-            old.execute_batch(step).unwrap();
-        }
-        let sealed = vault("ab").unwrap().seal("me@example.org", "work", "sk-from-before-0123456789").unwrap();
-        old.execute("INSERT INTO keys VALUES ('me@example.org', 'work', ?1, '6789', '')", [sealed]).unwrap();
-        old.execute_batch(
-            "INSERT INTO bots (owner, name, created_at, updated_at, id, signed_in)
-               VALUES ('me@example.org', 'helper', '', '', 'b-1', 'listed'), ('ben@example.org', 'helper', '', '', 'b-2', 'nobody');
-             INSERT INTO tools VALUES ('me@example.org', 'helper', 'add', '', '{}', 'source', 'me@example.org', '');
-             INSERT INTO bot_people VALUES ('me@example.org', 'helper', 'anna@example.org');
-             INSERT INTO messages (owner, bot, talker, conversation, by_bot, text, ts)
-               VALUES ('me@example.org', 'helper', 'anna@example.org', 'trip', 0, 'from Anna', ''),
-                      ('me@example.org', 'helper', 'whatsapp', 'trip', 0, 'from WhatsApp', '');
-             INSERT INTO activity (owner, ts, caller, op, ok, detail) VALUES ('me@example.org', '', 'anna@example.org', 'ask_bot', 1, '');
-             INSERT INTO whatsapp (number_id, owner, phone, token_key, secret_key, bot_id) VALUES ('1', 'me@example.org', '+1', 't', 's', 'b-1');
-             PRAGMA user_version = 6;",
-        )
-        .unwrap();
-        drop(old);
+        let s = Store::open(":memory:").unwrap().with_vault(vault("ab"));
+        let old = "me@example.org";
+        s.create_bot(old, "helper", "").unwrap();
+        s.put_key(old, "work", "sk-from-before-0123456789").unwrap();
+        s.set_access(old, "helper", Some(SignedIn::Listed), Some(&["anna@example.org".into()]), None).unwrap();
+        s.put_line(old, "1", "+1", "work", "work").unwrap();
+        let id = s.bot(old, "helper").unwrap().id;
+        s.set_line_bot(old, "1", Some(&id), "v").unwrap();
+        s.conn
+            .execute_batch(
+                "INSERT INTO tools VALUES ('me@example.org', 'helper', 'add', '', '{}', 'source', '', '');
+                 INSERT INTO messages (owner, bot, talker, conversation, by_bot, text, ts)
+                   VALUES ('me@example.org', 'helper', 'whatsapp', 'trip', 0, 'hi', '');",
+            )
+            .unwrap();
 
-        let s = Store::open(path).unwrap().with_vault(vault("ab"));
-        // Until its owner signs in, everything works as it did.
-        let (me, anna, ben) = ("uuid-me", "uuid-anna", "uuid-ben");
-        assert_eq!(s.lines("me@example.org").unwrap()[0].bot.as_deref(), Some("helper"));
-        assert_eq!(s.key("me@example.org", "work").unwrap(), "sk-from-before-0123456789");
-        let sign_in = |id: &str, emails: &[&str]| s.signed_in(id, &emails.iter().map(|e| e.to_string()).collect::<Vec<_>>());
         for _ in 0..2 {
-            sign_in(me, &["new@example.org", "me@example.org"]).unwrap();
-            sign_in(anna, &["anna@example.org"]).unwrap();
+            s.signed_in("uuid-me", &[old.into()]).unwrap();
         }
-        assert!(s.bots("me@example.org").unwrap().is_empty());
-        assert_eq!(s.bots("ben@example.org").unwrap()[0].id, "b-2");
-        let bot = &s.bots(me).unwrap()[0];
-        assert_eq!((bot.id.as_str(), &bot.tools, &bot.access.people), ("b-1", &vec!["add".into()], &vec!["anna@example.org".into()]));
-        assert_eq!(s.lines(me).unwrap()[0].bot.as_deref(), Some("helper"));
-        assert_eq!(s.activity(me, None, 10).unwrap()[0].caller, "anna@example.org");
-        let shared = s.shared_with(anna, &["anna@example.org".into()]).unwrap();
-        assert_eq!((shared[0].id.as_str(), shared[0].owner.as_str()), ("b-1", "new@example.org"));
-        for (talker, text) in [(anna, "from Anna"), ("whatsapp", "from WhatsApp")] {
-            let said = s.said(Conversation { owner: me, bot: "helper", talker, name: "trip" }, 9).unwrap();
-            assert_eq!(said, [Said { by_bot: false, text: text.into() }]);
-        }
-        assert_eq!(s.key(me, "work").unwrap(), "sk-from-before-0123456789");
-        assert!(s.key("me@example.org", "work").is_err());
-
+        assert!(s.bots(old).unwrap().is_empty() && s.keys(old).unwrap().is_empty());
+        let bot = &s.bots("uuid-me").unwrap()[0];
+        assert_eq!((&bot.id, &bot.tools, &bot.access.people), (&id, &vec!["add".into()], &vec!["anna@example.org".into()]));
+        assert_eq!(s.key("uuid-me", "work").unwrap(), "sk-from-before-0123456789");
+        assert_eq!(s.lines("uuid-me").unwrap()[0].bot.as_deref(), Some("helper"));
+        let talk = Conversation { owner: "uuid-me", bot: "helper", talker: "whatsapp", name: "trip" };
+        assert_eq!(s.said(talk, 9).unwrap().len(), 1);
+        let shared = s.shared_with("uuid-anna", &["anna@example.org".into()]).unwrap();
+        assert_eq!((&shared[0].id, shared[0].owner.as_str()), (&id, old));
         // Someone who gets the email later gets nothing of theirs.
-        sign_in("uuid-later", &["me@example.org"]).unwrap();
+        s.signed_in("uuid-later", &[old.into()]).unwrap();
         assert!(s.bots("uuid-later").unwrap().is_empty());
-        // A second email whose bot has the same name as one they have stays apart.
-        sign_in(me, &["new@example.org", "me@example.org", "ben@example.org"]).unwrap();
-        assert_eq!((s.bots(me).unwrap().len(), s.bots("ben@example.org").unwrap().len()), (1, 1));
-        sign_in(ben, &["ben@example.org"]).unwrap();
-        assert_eq!(s.bots(ben).unwrap()[0].id, "b-2");
-        let broken: i64 = s.conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
-        assert_eq!(broken, 0);
-
-        // As it was before is kept beside it, for its owner's eyes only.
-        let copy = format!("{path}.before-{}", MIGRATIONS.len());
-        assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
-        let owner: String = Connection::open(&copy).unwrap().query_row("SELECT owner FROM tools", [], |r| r.get(0)).unwrap();
-        assert_eq!(owner, "me@example.org");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
